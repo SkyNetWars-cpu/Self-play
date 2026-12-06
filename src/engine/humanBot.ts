@@ -508,7 +508,7 @@ export function computeHumanBotAction(
           mem.progressGoalTag = goalTag;
           mem.progressBestDistance = targetDistance;
           mem.noProgressTimer = 0;
-        } else if (targetDistance < mem.progressBestDistance - 0.16) {
+        } else if (targetDistance < mem.progressBestDistance - 0.05) {
           mem.progressBestDistance = targetDistance;
           mem.noProgressTimer = 0;
         } else {
