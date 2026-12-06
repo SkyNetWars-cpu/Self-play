@@ -469,20 +469,71 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       if (hero.lightningShieldOn) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
-        ctx.lineWidth = 2;
+        const pulse = 0.82 + Math.sin(timeSec * 8) * 0.12;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+        ctx.lineWidth = 2.2;
         ctx.setLineDash([5, 3]);
         ctx.beginPath();
-        ctx.arc(hx, hy - 3, 20, timeSec * 2.4, timeSec * 2.4 + Math.PI * 2);
+        ctx.arc(hx, hy - 3, 20 * pulse, timeSec * 2.4, timeSec * 2.4 + Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
+        // Small orbiting electric sparks make the toggle state readable at a glance.
+        for (let i = 0; i < 6; i++) {
+          const a = timeSec * 3.2 + i * Math.PI / 3;
+          const sx = hx + Math.cos(a) * (19 + Math.sin(timeSec * 9 + i) * 2);
+          const sy = hy - 3 + Math.sin(a) * 13;
+          ctx.fillStyle = '#BAE6FD';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        // Lightning arcs jump from the shield to nearby enemies.
+        for (const enemy of state.enemies) {
+          if (enemy.hp <= 0 || Math.hypot(enemy.x - hero.x, enemy.y - hero.y) > 2.1) continue;
+          const ex = enemy.x * TILE_PX - camX + TILE_PX / 2;
+          const ey = enemy.y * TILE_PX - camY + TILE_PX / 2;
+          const dx = ex - hx, dy = ey - hy;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = -dy / len, ny = dx / len;
+          ctx.strokeStyle = 'rgba(125, 211, 252, 0.78)';
+          ctx.lineWidth = 1.7;
+          ctx.beginPath();
+          ctx.moveTo(hx + dx / len * 17, hy + dy / len * 17);
+          for (let s = 1; s < 5; s++) {
+            const t = s / 5;
+            const jitter = Math.sin(timeSec * 31 + s * 12 + enemy.x) * 5;
+            ctx.lineTo(hx + dx * t + nx * jitter, hy + dy * t + ny * jitter);
+          }
+          ctx.lineTo(ex, ey - 4);
+          ctx.stroke();
+        }
         ctx.restore();
       }
       if (hero.titanPowerTimer > 0) {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+        ctx.save();
+        const pulse = 1 + Math.sin(timeSec * 5.5) * 0.08;
+        const aura = ctx.createRadialGradient(hx, hy, 3, hx, hy, 27 * pulse);
+        aura.addColorStop(0, 'rgba(251, 191, 36, 0.22)');
+        aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 27 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(hx, hy - 3, 17, 0, Math.PI * 2);
+        ctx.arc(hx, hy - 3, 17 * pulse, timeSec * 1.8, timeSec * 1.8 + Math.PI * 2);
         ctx.stroke();
+        for (let i = 0; i < 5; i++) {
+          const a = timeSec * 2.2 + i * Math.PI * 2 / 5;
+          const sx = hx + Math.cos(a) * 22;
+          const sy = hy - 3 + Math.sin(a) * 16;
+          ctx.fillStyle = '#FDE68A';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
       }
 
       ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
@@ -529,64 +580,177 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
     }
 
-    // 8. Spell & Slash Effects
+    // 8. Spell & Slash Effects — procedural Canvas VFX; gameplay values remain untouched.
     for (const fx of state.effects) {
       const fxX = Math.round(fx.x * TILE_PX - camX + TILE_PX / 2);
       const fxY = Math.round(fx.y * TILE_PX - camY + TILE_PX / 2);
-      const progress = 1 - fx.ttl / Math.max(0.01, fx.maxTtl);
-      const alpha = Math.max(0, 1 - progress);
-      const radPx = fx.radius * TILE_PX * (0.45 + 0.55 * progress);
+      const progress = Math.max(0, Math.min(1, 1 - fx.ttl / Math.max(0.01, fx.maxTtl)));
+      const fade = Math.max(0, 1 - progress);
+      const radius = fx.radius * TILE_PX * (0.18 + 0.82 * progress);
+      const seed = fx.x * 17.13 + fx.y * 31.7;
 
       ctx.save();
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = fade;
       if (fx.kind === 'SLASH') {
-        ctx.strokeStyle = '#FDE68A';
-        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#FEF3C7';
+        ctx.lineWidth = 3.5;
         ctx.beginPath();
-        ctx.arc(fxX, fxY, 13 + progress * 7, -0.7, 1.3);
+        ctx.arc(fxX, fxY, 12 + progress * 12, -0.9, 1.35);
         ctx.stroke();
-      } else if (fx.kind === 'FIRE_NOVA') {
-        ctx.fillStyle = 'rgba(249, 115, 22, 0.25)';
-        ctx.strokeStyle = '#FB923C';
-        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.arc(fxX, fxY, 17 + progress * 10, -0.65, 1.1);
         ctx.stroke();
       } else if (fx.kind === 'AVALANCHE') {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
-        ctx.strokeStyle = '#F59E0B';
+        // Earthquake: expanding impact ring, ground fractures and flying debris.
+        ctx.strokeStyle = '#FBBF24';
         ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.arc(fxX, fxY, radius, 0, Math.PI * 2);
         ctx.stroke();
-      } else if (fx.kind === 'BLIZZARD' || fx.kind === 'ICE_LANCE') {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
-        ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (fx.kind === 'LIGHTNING') {
-        ctx.strokeStyle = '#7DD3FC';
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
         ctx.lineWidth = 2;
+        for (let i = 0; i < 8; i++) {
+          const a = i * Math.PI / 4 + 0.16;
+          const inner = radius * (0.28 + (i % 3) * 0.08);
+          const outer = radius * (0.78 + (i % 2) * 0.12);
+          ctx.beginPath();
+          ctx.moveTo(fxX + Math.cos(a) * inner, fxY + Math.sin(a) * inner);
+          ctx.lineTo(fxX + Math.cos(a + 0.12) * (inner + outer) / 2, fxY + Math.sin(a + 0.12) * (inner + outer) / 2);
+          ctx.lineTo(fxX + Math.cos(a - 0.08) * outer, fxY + Math.sin(a - 0.08) * outer);
+          ctx.stroke();
+        }
+        for (let i = 0; i < 12; i++) {
+          const a = i * 2.399 + seed;
+          const dist = radius * (0.35 + ((i * 7) % 11) / 14);
+          const lift = Math.sin(progress * Math.PI) * (5 + (i % 4) * 3);
+          ctx.fillStyle = i % 2 ? '#D6A65B' : '#FDE68A';
+          ctx.save();
+          ctx.translate(fxX + Math.cos(a) * dist, fxY + Math.sin(a) * dist - lift);
+          ctx.rotate(a + progress * 4);
+          ctx.fillRect(-2, -2, 4 + (i % 3), 4 + (i % 2));
+          ctx.restore();
+        }
+      } else if (fx.kind === 'FIRE_NOVA') {
+        // Fire nova: hot core, layered flame ring and outward sparks.
+        const core = ctx.createRadialGradient(fxX, fxY, 2, fxX, fxY, Math.max(5, radius * 0.72));
+        core.addColorStop(0, 'rgba(255, 245, 190, 0.92)');
+        core.addColorStop(0.35, 'rgba(251, 146, 60, 0.58)');
+        core.addColorStop(1, 'rgba(220, 38, 38, 0)');
+        ctx.fillStyle = core;
         ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
+        ctx.arc(fxX, fxY, radius * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#FDBA74';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(fxX, fxY, radius, 0, Math.PI * 2);
         ctx.stroke();
+        for (let i = 0; i < 18; i++) {
+          const a = i * 2.399 + seed;
+          const dist = radius * (0.35 + ((i * 13) % 17) / 20);
+          const flicker = 0.55 + 0.45 * Math.sin(timeSec * 24 + i * 4);
+          const sx = fxX + Math.cos(a) * dist;
+          const sy = fxY + Math.sin(a) * dist - Math.sin(progress * Math.PI) * (5 + (i % 5) * 2);
+          ctx.fillStyle = i % 3 === 0 ? '#FFF7AE' : i % 2 ? '#FB923C' : '#EF4444';
+          ctx.beginPath();
+          ctx.arc(sx, sy, (1.2 + (i % 3)) * flicker, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (fx.kind === 'ICE_LANCE') {
+        // Crystal impact at the target, with a directional trail from the caster.
+        const hx = state.hero.x * TILE_PX - camX + TILE_PX / 2;
+        const hy = state.hero.y * TILE_PX - camY + TILE_PX / 2;
+        const dx = fxX - hx, dy = fxY - hy;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len, uy = dy / len;
+        const headX = fxX - ux * (1 - progress) * 30;
+        const headY = fxY - uy * (1 - progress) * 30;
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.72)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(hx + ux * 18, hy + uy * 18);
+        ctx.lineTo(headX, headY);
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(headX, headY);
+        ctx.rotate(Math.atan2(dy, dx));
+        ctx.fillStyle = '#E0F2FE';
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(11, 0); ctx.lineTo(-5, -5); ctx.lineTo(-2, 0); ctx.lineTo(-5, 5); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.restore();
+        for (let i = 0; i < 7; i++) {
+          const a = i * 2.399 + seed;
+          const dist = 5 + progress * 17 + (i % 3) * 3;
+          ctx.fillStyle = '#BAE6FD';
+          ctx.fillRect(fxX + Math.cos(a) * dist, fxY + Math.sin(a) * dist, 2, 2);
+        }
+      } else if (fx.kind === 'BLIZZARD') {
+        // Frost field: layered ice circles, snow crystals and drifting flakes.
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#7DD3FC';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius, 0, Math.PI * 2); ctx.stroke();
+        ctx.strokeStyle = 'rgba(186, 230, 253, 0.8)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * 0.62, timeSec * 1.5, timeSec * 1.5 + Math.PI * 1.6); ctx.stroke();
+        for (let i = 0; i < 14; i++) {
+          const a = i * 2.399 + seed;
+          const dist = radius * (0.2 + ((i * 5) % 13) / 16);
+          const sx = fxX + Math.cos(a + timeSec * 0.35) * dist;
+          const sy = fxY + Math.sin(a + timeSec * 0.35) * dist + Math.sin(timeSec * 3 + i) * 3;
+          ctx.fillStyle = i % 3 ? '#BAE6FD' : '#FFFFFF';
+          ctx.beginPath(); ctx.arc(sx, sy, 1.2 + (i % 2), 0, Math.PI * 2); ctx.fill();
+          if (i % 3 === 0) {
+            ctx.beginPath(); ctx.moveTo(sx - 3, sy); ctx.lineTo(sx + 3, sy); ctx.moveTo(sx, sy - 3); ctx.lineTo(sx, sy + 3); ctx.stroke();
+          }
+        }
+      } else if (fx.kind === 'LIGHTNING') {
+        // Each triggered shield pulse draws jagged bolts radiating through its area.
+        for (let i = 0; i < 7; i++) {
+          const a = i * Math.PI * 2 / 7 + timeSec * 2.5;
+          const ex = fxX + Math.cos(a) * radius;
+          const ey = fxY + Math.sin(a) * radius;
+          const nx = -Math.sin(a), ny = Math.cos(a);
+          ctx.strokeStyle = i % 2 ? '#7DD3FC' : '#E0F2FE';
+          ctx.lineWidth = 1.5 + (i % 2);
+          ctx.beginPath(); ctx.moveTo(fxX, fxY);
+          for (let s = 1; s < 5; s++) {
+            const t = s / 5;
+            const jitter = Math.sin(timeSec * 38 + i * 7 + s * 13) * 7;
+            ctx.lineTo(fxX + Math.cos(a) * radius * t + nx * jitter, fxY + Math.sin(a) * radius * t + ny * jitter);
+          }
+          ctx.lineTo(ex, ey); ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.9)';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * (0.45 + progress * 0.55), 0, Math.PI * 2); ctx.stroke();
+      } else if (fx.kind === 'LEVEL_UP') {
+        // Titan's Might activation: radiant golden pulse and orbiting sparks.
+        const pulse = 1 + Math.sin(timeSec * 18) * 0.12;
+        const glow = ctx.createRadialGradient(fxX, fxY, 2, fxX, fxY, radius * 1.8);
+        glow.addColorStop(0, 'rgba(253, 230, 138, 0.7)');
+        glow.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * 1.8, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#FDE68A';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * pulse, timeSec * 3, timeSec * 3 + Math.PI * 2); ctx.stroke();
+        for (let i = 0; i < 12; i++) {
+          const a = i * Math.PI / 6 + timeSec * 2;
+          const dist = radius * (0.45 + progress * 0.55);
+          ctx.fillStyle = '#FBBF24';
+          ctx.beginPath(); ctx.arc(fxX + Math.cos(a) * dist, fxY + Math.sin(a) * dist, 1.7, 0, Math.PI * 2); ctx.fill();
+        }
       } else if (fx.kind === 'HEAL') {
         ctx.strokeStyle = '#34D399';
         ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, 11 + progress * 12, 0, Math.PI * 2);
-        ctx.stroke();
-      } else if (fx.kind === 'LEVEL_UP') {
-        ctx.strokeStyle = '#FBBF24';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, 14 + progress * 24, 0, Math.PI * 2);
-        ctx.stroke();
+        ctx.beginPath(); ctx.arc(fxX, fxY, 11 + progress * 12, 0, Math.PI * 2); ctx.stroke();
       }
       ctx.restore();
     }
