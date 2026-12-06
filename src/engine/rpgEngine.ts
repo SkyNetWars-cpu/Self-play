@@ -1472,23 +1472,9 @@ export function applyVirtualKey(
       hero.animState = 'CAST';
       hero.animTimer = 0.42;
       soundFx.spell();
-      state.effects.push({
-        id: nextUid('fx'),
-        kind: 'BLIZZARD',
-        x: hero.x,
-        y: hero.y,
-        radius: 3.4,
-        ttl: 0.85,
-        maxTtl: 0.85,
-      });
-      const baseDmg = def.dmg + hero.atk * 1.45 + lvl * 35;
-      for (const e of [...state.enemies]) {
-        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.5) {
-          e.slowTimer = Math.max(e.slowTimer, 4.0);
-          damageEnemy(state, db, e, baseDmg, true);
-        }
-      }
-      pushLog(state, 'COMBAT', `Вызвано «${def.name}»`);
+      hero.blizzardTimer = 5;
+      hero.blizzardPulseTimer = 0;
+      pushLog(state, 'COMBAT', `Вызвано «${def.name}» — ледяные взрывы в течение 5 секунд`);
       break;
     }
     case 'INTERACT': {
@@ -1596,6 +1582,33 @@ export function stepSimulation(
   hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
   const manaRegen = 1.8 + hero.level * 0.25 + (hero.skillLevels[11] || 0) * (db.skills[11]?.dmg ?? 2);
   hero.mp = Math.min(hero.maxMp, hero.mp + manaRegen * dt);
+
+  if ((hero.blizzardTimer || 0) > 0) {
+    hero.blizzardTimer = Math.max(0, (hero.blizzardTimer || 0) - dt);
+    hero.blizzardPulseTimer = (hero.blizzardPulseTimer || 0) - dt;
+    if (hero.blizzardPulseTimer <= 0) {
+      hero.blizzardPulseTimer = 1;
+      const blizzardSkill = db.skills[5];
+      const blizzardLevel = hero.skillLevels[5] || 0;
+      const pulseDamage =
+        ((blizzardSkill?.dmg ?? 135) + hero.atk * 1.45 + blizzardLevel * 35) / 5;
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'BLIZZARD',
+        x: hero.x,
+        y: hero.y,
+        radius: 3.4,
+        ttl: 0.85,
+        maxTtl: 0.85,
+      });
+      for (const enemy of [...state.enemies]) {
+        if (enemy.hp > 0 && Math.hypot(enemy.x - hero.x, enemy.y - hero.y) <= 3.5) {
+          enemy.slowTimer = Math.max(enemy.slowTimer, 1.2);
+          damageEnemy(state, db, enemy, pulseDamage, true);
+        }
+      }
+    }
+  }
 
   if (hero.lightningShieldOn && hero.mp >= 4) {
     const hasAdjacent = state.enemies.some((e) => e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1);
