@@ -162,13 +162,13 @@ function findWalkableRetreatTile(
 
   // Search a compact ring around the hero. Candidate positions must be
   // reachable, not merely walkable, so the dodge never asks for a wall-crossing.
-  for (let dy = -3; dy <= 3; dy++) {
-    for (let dx = -3; dx <= 3; dx++) {
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
       if (dx === 0 && dy === 0) continue;
       const nx = cx + dx;
       const ny = cy + dy;
       const travelDistance = Math.hypot(nx - hx, ny - hy);
-      if (travelDistance < 1.15 || travelDistance > 3.65) continue;
+      if (travelDistance < 1.15 || travelDistance > 2.85) continue;
       if (!isWalkable(map, nx, ny)) continue;
 
       const route = findPathAStarFull(map, hx, hy, nx, ny, 100);
@@ -591,7 +591,7 @@ export function computeHumanBotAction(
     hero.potionCooldown > 0 &&
     !isBlacklisted('kite')
   ) {
-    const safeTile = findWalkableRetreatTile(map, hero.x, hero.y, nearestEnemy.x, nearestEnemy.y);
+    const safeTile = findWalkableRetreatTile(map, hero.x, hero.y, [nearestEnemy]);
     if (safeTile) {
       const step = followGoal('kite', safeTile[0], safeTile[1], 120);
       if (step) {
