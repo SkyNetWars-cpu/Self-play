@@ -23,6 +23,7 @@ import {
   findPathAStarFull,
   isWalkable,
 } from './pathfinding';
+import { buildRouteNetwork } from './routePlanner';
 
 let uidCounter = 1;
 export function nextUid(prefix: string): string {
@@ -1687,10 +1688,16 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
   for (let i = 0; i < ally.skillCooldowns.length; i++) ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
 
   const heroDistance = Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y);
-  const target = state.enemies.filter(e => e.hp > 0)
-    .map(enemy => ({ enemy, d: Math.hypot(enemy.x - ally.x, enemy.y - ally.y), hd: Math.hypot(enemy.x - state.hero.x, enemy.y - state.hero.y) }))
-    .filter(v => v.d <= 16 || v.hd <= 12)
-    .sort((a,b) => Math.min(a.d,a.hd*0.78)-Math.min(b.d,b.hd*0.78))[0]?.enemy;
+  const enemyRoutes = buildRouteNetwork(map, ally.x, ally.y, state.enemies
+    .filter(e => e.hp > 0 && (Math.hypot(e.x-ally.x,e.y-ally.y)<=20 || Math.hypot(e.x-state.hero.x,e.y-state.hero.y)<=14))
+    .map(enemy => ({
+      id: enemy.uid,
+      kind: enemy.isBoss ? 'BOSS' as const : 'ENEMY' as const,
+      x: enemy.x, y: enemy.y,
+      urgency: enemy.attackCooldown <= 0.7 ? 16 : 0,
+    })));
+  const targetUid = enemyRoutes[0]?.id;
+  const target = state.enemies.find(e => e.uid === targetUid && e.hp > 0) || null;
 
   // Self-healing is a separate decision, not a copy of the hero's action.
   if (ally.hp < ally.maxHp * 0.58 && (ally.skillLevels[13] || 0) > 0 &&
@@ -1762,25 +1769,18 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
 
   if (!goal) { companion.path=[]; ally.animState='IDLE'; return; }
 
-  // Full-map BFS pathfinding; the scout does not rely on the hero's local view.
+  // Shared path network: one shortest-path tree routes around walls to the current task.
   if (companion.repathTimer <= 0) {
-    const sx=Math.max(0,Math.min(map.w-1,Math.round(ally.x))), sy=Math.max(0,Math.min(map.h-1,Math.round(ally.y)));
-    const start=sy*map.w+sx, total=map.w*map.h, prev=new Int32Array(total).fill(-1);
-    const seen=new Uint8Array(total), queue=new Int32Array(total); let head=0,tail=0;
-    queue[tail++]=start; seen[start]=1; let end=-1,best=start;
-    let bestD=Math.hypot(sx-goal.x,sy-goal.y);
-    const dirs:[[number,number],[number,number],[number,number],[number,number]]=[[0,-1],[0,1],[-1,0],[1,0]];
-    while(head<tail){
-      const k=queue[head++],x=k%map.w,y=Math.floor(k/map.w),d=Math.hypot(x-goal.x,y-goal.y);
-      if(d<bestD){bestD=d;best=k;} if(d<=goal.stop){end=k;break;}
-      for(const [dx,dy] of dirs){const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=map.w||ny>=map.h||map.walk[ny]?.[nx]!==1)continue;
-        const nk=ny*map.w+nx;if(seen[nk])continue;seen[nk]=1;prev[nk]=k;queue[tail++]=nk;}
-    }
-    if(end<0 && best!==start)end=best;
-    const route:[number,number][]=[];
-    if(end>=0 && end!==start){let k=end;while(k!==start&&k>=0&&route.length<total){route.push([k%map.w,Math.floor(k/map.w)]);k=prev[k];}
-      if(k===start)route.reverse();else route.length=0;}
-    companion.path=route; companion.repathTimer=0.18;
+    const kind = target ? (target.isBoss ? 'BOSS' : 'ENEMY')
+      : objective?.kind === 'RESOURCE' ? 'RESOURCE'
+      : objective?.kind === 'LOOT' ? 'LOOT'
+      : 'FOLLOW';
+    const route = buildRouteNetwork(map, ally.x, ally.y, [{
+      id: 'companion-current-goal', kind, x: moveTarget.x, y: moveTarget.y,
+      urgency: target && target.attackCooldown <= 0.7 ? 16 : 0,
+    }])[0];
+    companion.path = route?.path || [];
+    companion.repathTimer = 0.18;
   }
   while(companion.path.length && Math.hypot(companion.path[0][0]-ally.x,companion.path[0][1]-ally.y)<0.18) companion.path.shift();
   const waypoint=companion.path[0];
