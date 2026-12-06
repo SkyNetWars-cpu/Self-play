@@ -3,7 +3,8 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, loadMapIntoState, stepSimulation } from './engine/rpgEngine';
+import { createInitialSimulation, loadMapIntoState, stepSimulation, updateCompanionAI } from './engine/rpgEngine';
+import { repairCompanionPosition, resetBrainIfIdle } from './engine/aiRecovery';
 import { computeReachableMask } from './engine/pathfinding';
 import {
   AtlasData,
@@ -200,6 +201,12 @@ export default function App() {
         while (remaining > 0.0001) {
           const dt = Math.min(subStep, remaining);
           remaining -= dt;
+          // Run recovery and companion logic in the real simulation loop.
+          // These were previously present only in the unused root App.tsx.
+          repairCompanionPosition(sim, assets.maps);
+          updateCompanionAI(sim, assets.maps, assets.db, dt);
+          resetBrainIfIdle(sim, assets.maps, botMemRef.current, dt);
+
           const chosenKey = computeHumanBotAction(
             sim,
             assets.maps,
