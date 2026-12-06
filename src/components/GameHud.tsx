@@ -16,7 +16,7 @@ interface GameHudProps {
   openWindow: GameWindow;
   onSelectWindow: (win: GameWindow) => void;
   onTogglePause: () => void;
-  onSetSpeed: (speed: 1 | 2 | 4) => void;
+  onSetSpeed: (speed: 1 | 2 | 8 | 20 | 100) => void;
   onToggleMute: () => void;
   onRestart: () => void;
   onTeleportToFirstLocation: () => void;
