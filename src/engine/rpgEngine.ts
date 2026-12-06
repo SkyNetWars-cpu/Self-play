@@ -1703,9 +1703,13 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
       try {
         if (skillIndex >= 0) {
           const skill = db.skills[skillIndex];
-          ally.mp -= skill.mpCost || 0;
-          ally.skillCooldowns[skillIndex] = skill.cooldown || 5;
-          damageEnemy(state, db, target, (skill.dmg || 30) + ally.atk * 1.1, true);
+          if (skill) {
+            ally.mp -= skill.mpCost || 0;
+            ally.skillCooldowns[skillIndex] = skill.cooldown || 5;
+            damageEnemy(state, db, target, (skill.dmg || 30) + ally.atk * 1.1, true);
+          } else {
+            damageEnemy(state, db, target, ally.atk, false);
+          }
           state.effects.push({ id: nextUid('fx'), kind: 'SLASH', x: target.x, y: target.y, radius: 1.35, ttl: 0.5, maxTtl: 0.5 });
         } else {
           damageEnemy(state, db, target, ally.atk * (0.9 + Math.random() * 0.2), false);
@@ -1725,7 +1729,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
 
   // Connected-component BFS guarantees a route through walkable cells and
   // chooses a reachable stopping tile beside the enemy/player.
-  if (companion.repathTimer <= 0 || companion.path.length === 0) {
+  if (companion.repathTimer <= 0) {
     const sx = Math.max(0, Math.min(map.w - 1, Math.round(ally.x)));
     const sy = Math.max(0, Math.min(map.h - 1, Math.round(ally.y)));
     const startKey = sy * map.w + sx;
