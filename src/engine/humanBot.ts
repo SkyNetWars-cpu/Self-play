@@ -575,6 +575,9 @@ export function computeHumanBotAction(
       mem.moveIntentTime = 0;
       mem.reversalCount = 0;
       mem.progressOrigin = [hero.x, hero.y];
+      mem.progressGoalTag = '';
+      mem.progressBestDistance = Infinity;
+      mem.noProgressTimer = 0;
     }
 
     mem.lastState = botState;
