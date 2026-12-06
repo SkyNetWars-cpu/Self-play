@@ -380,15 +380,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const actorScale = enemy.isBoss ? ACTOR_SCALE * 1.25 : ACTOR_SCALE;
       const actorStates = atlas.actors[enemy.actorId];
-      // Monster atlas direction order is UP, DOWN, LEFT, RIGHT.
-      // Game Direction order is UP, LEFT, DOWN, RIGHT.
-      const mobDirOffset: Record<Direction, number> = {
-        0: 0, // UP
-        1: 2, // LEFT
-        2: 1, // DOWN
-        3: 3, // RIGHT
-      };
-      const mobDir = mobDirOffset[enemy.dir];
+      // All J2ME actors use the same four-direction atlas order.
+      // Match the verified actor 34 mapping above rather than assuming a separate mob order.
+      const mobDir = HERO_DIR_OFFSET[enemy.dir];
       // The 12-state layout is the only layout with verified idle/attack/walk groups.
       // Actors with fewer states safely use their own directional idle set.
       const hasActionStates = !!actorStates && actorStates.length >= 12;
