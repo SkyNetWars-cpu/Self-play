@@ -449,7 +449,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           <span className="hidden sm:inline px-1.5 text-[10px] font-mono-num text-sky-300 tabular-nums border-r border-slate-800 pr-2 mr-0.5">
             MP×{mpPotions}
           </span>
-          {([1, 2, 4] as const).map((sp) => (
+          {([1, 2, 8, 20, 100] as const).map((sp) => (
             <button
               key={sp}
               type="button"
