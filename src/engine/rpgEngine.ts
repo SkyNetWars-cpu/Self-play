@@ -1737,7 +1737,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
   let goal: {x:number;y:number;stop:number} | null = target
     ? {x:target.x,y:target.y,stop:1.15}
     : objective ? {x:objective.x,y:objective.y,stop:0.85}
-    : heroDistance > 4.5 ? {x:state.hero.x,y:state.hero.y,stop:2}
+    : heroDistance > 10.0 ? {x:state.hero.x,y:state.hero.y,stop:2}
     : null;
 
   if (objective && Math.hypot(objective.x-ally.x,objective.y-ally.y) <= 1.5) {
