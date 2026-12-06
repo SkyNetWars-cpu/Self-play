@@ -84,6 +84,7 @@ export interface ItemDef {
   atk: number;
   def: number;
   lifesteal: number;
+  critBonus?: number;
   price: number;
   reqLevel: number;
   desc: string;
