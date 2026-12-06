@@ -20,6 +20,7 @@ import {
   computeReachableMask,
   findNearestReachable,
   findNearestWalkable,
+  findPathAStarFull,
   isWalkable,
 } from './pathfinding';
 
