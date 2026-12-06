@@ -129,8 +129,8 @@ function findNearestUnexploredCell(
   let bestDist = Infinity;
   for (let y = 1; y < map.h - 1; y++) {
     for (let x = 1; x < map.w - 1; x++) {
-      if (reachable[y * map.w + x] !== 1 || explored.has(\`\${x},\${y}\`)) continue;
-      const tag = \`explore:\${x},\${y}\`;
+      if (reachable[y * map.w + x] !== 1 || explored.has(`${x},${y}`)) continue;
+      const tag = `explore:${x},${y}`;
       if ((mem.unreachableUntil.get(tag) || 0) > state.elapsedSec) continue;
       const dist = Math.hypot(x - hx, y - hy);
       if (dist > 1.35 && dist < bestDist) {
@@ -967,7 +967,7 @@ export function computeHumanBotAction(
   mem.humanPauseTimer = 0.35;
   return commitAction(
     'IDLE_THINK',
-    \`Локация «\${map.name}» осмотрена — ожидаю следующий маршрут\`,
+    `Локация «${map.name}» осмотрена — ожидаю следующий маршрут`,
     map.name,
     'NONE'
   );
