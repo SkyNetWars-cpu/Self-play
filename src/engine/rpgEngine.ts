@@ -642,20 +642,40 @@ export function loadMapIntoState(
     }
   }
 
-  const targetEnemyCount = safeId === 1 ? 6 : Math.min(16, Math.max(8, Math.floor((map.w * map.h) / 95)));
+  const activeQuestForSpawns = db.quests[state.activeQuestIdx];
+  const remainingQuestKills =
+    activeQuestForSpawns?.targetMap === safeId
+      ? Math.max(0, activeQuestForSpawns.killsNeeded - state.questKills)
+      : 0;
+  const baseEnemyCount = safeId === 1 ? 6 : Math.min(16, Math.max(8, Math.floor((map.w * map.h) / 95)));
+  // Quest maps must contain enough enemies to finish the kill objective in one visit.
+  const targetEnemyCount = Math.min(16, Math.max(baseEnemyCount, remainingQuestKills));
+  const minSpawnDistance = safeId === 1 ? 7.5 : 4.5;
+  const occupiedSpawnTiles = new Set(candidatePoints.map(([x, y]) => `${x},${y}`));
+  const eligiblePoints = candidatePoints.filter(
+    ([x, y]) => Math.hypot(x - hx, y - hy) >= minSpawnDistance
+  );
+  candidatePoints.length = 0;
+  candidatePoints.push(...eligiblePoints);
   let tries = 0;
-  while (candidatePoints.length < targetEnemyCount && tries < 240) {
+  while (candidatePoints.length < targetEnemyCount && tries < 1200) {
     tries++;
     const rx = 2 + Math.floor(Math.random() * Math.max(1, map.w - 4));
     const ry = 2 + Math.floor(Math.random() * Math.max(1, map.h - 4));
-    if (isWalkable(map, rx, ry) && reachMask[ry * map.w + rx] === 1) {
+    const key = `${rx},${ry}`;
+    if (
+      !occupiedSpawnTiles.has(key) &&
+      Math.hypot(rx - hx, ry - hy) >= minSpawnDistance &&
+      isWalkable(map, rx, ry) &&
+      reachMask[ry * map.w + rx] === 1
+    ) {
+      occupiedSpawnTiles.add(key);
       candidatePoints.push([rx, ry]);
     }
   }
 
   for (let i = 0; i < Math.min(targetEnemyCount, candidatePoints.length); i++) {
     const [ex, ey] = candidatePoints[i];
-    if (Math.hypot(ex - hx, ey - hy) < (safeId === 1 ? 7.5 : 4.5)) continue;
 
     let def: MonsterDef;
     if (i === candidatePoints.length - 1 && bossDefs.length > 0) {
@@ -715,7 +735,9 @@ export function loadMapIntoState(
     const rx = Math.max(2, Math.min(map.w - 3, Math.round(map.w * (0.22 + ((r * 0.23) % 0.65)))));
     const ry = Math.max(2, Math.min(map.h - 3, Math.round(map.h * (0.25 + (((r + 1) * 0.27) % 0.6)))));
     const [nx, ny] = findNearestReachable(map, reachMask, rx, ry);
-    if (Math.hypot(nx - hx, ny - hy) > 2.5) {
+    // Never omit quest relics just because their generated position is near the entry.
+    // They are mandatory objectives and the bot must be able to collect both on this visit.
+    if (isQuestMap || Math.hypot(nx - hx, ny - hy) > 2.5) {
       resources.push({
         uid: nextUid('res'),
         kind: nodeDefs[r].kind,
@@ -1163,7 +1185,13 @@ function harvestResource(state: SimulationState, db: GameDatabase, res: Resource
   }
 
   const activeQuest = db.quests[state.activeQuestIdx];
-  if (activeQuest && state.currentMapId === activeQuest.targetMap && !state.completedQuests.includes(activeQuest.id)) {
+  // Only relics are quest trophies. Herbs and rune shrines must not advance this objective.
+  if (
+    res.kind === 'RELIC' &&
+    activeQuest &&
+    state.currentMapId === activeQuest.targetMap &&
+    !state.completedQuests.includes(activeQuest.id)
+  ) {
     state.questItemsFound = Math.min(state.questItemsNeeded, state.questItemsFound + 1);
     checkQuestReadyState(state, db);
   }
