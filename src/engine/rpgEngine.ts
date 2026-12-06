@@ -270,10 +270,10 @@ export function upgradeAdaptiveSkill(
   // Adapt skill choice to current tactical needs
   const order =
     tactic === 'CAUTIOUS'
-      ? [6, 2, 7, 11, 3, 0, 1, 4, 5, 10, 9, 8, 12]
+      ? [13, 6, 2, 7, 11, 3, 14, 15, 0, 1, 4, 5, 10, 9, 8, 12]
       : tactic === 'BERSERK'
-      ? [0, 8, 12, 1, 2, 5, 3, 4, 11, 6, 7, 9, 10]
-      : [0, 2, 3, 6, 1, 4, 8, 11, 5, 7, 9, 10, 12];
+      ? [15, 14, 0, 8, 12, 1, 2, 5, 3, 13, 4, 11, 6, 7, 9, 10]
+      : [13, 0, 2, 3, 14, 6, 1, 15, 4, 8, 11, 5, 7, 9, 10, 12];
 
   for (const sIdx of order) {
     const skill = db.skills[sIdx];
@@ -1486,6 +1486,72 @@ export function applyVirtualKey(
       pushLog(state, 'COMBAT', `Вызвано «${def.name}» — ледяные взрывы в течение 5 секунд`);
       break;
     }
+    case 'SKILL_R': {
+      const lvl = hero.skillLevels[13] || 0;
+      const def = db.skills[13];
+      if (lvl <= 0 || !def || hero.skillCooldowns[13] > 0 || hero.mp < def.mpCost || (hero.regenerationTimer || 0) > 0) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[13] = def.cooldown;
+      hero.regenerationTimer = 6;
+      hero.regenerationPulseTimer = 0;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: hero.x, y: hero.y, radius: 2.0, ttl: 0.8, maxTtl: 0.8 });
+      pushLog(state, 'COMBAT', \`Запущен «\${def.name}» — восстановление здоровья\`);
+      break;
+    }
+    case 'SKILL_F': {
+      const lvl = hero.skillLevels[14] || 0;
+      const def = db.skills[14];
+      if (lvl <= 0 || !def || hero.skillCooldowns[14] > 0 || hero.mp < def.mpCost) break;
+      const target = state.enemies
+        .filter((enemy) => enemy.hp > 0)
+        .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y))[0];
+      if (!target || Math.hypot(target.x - hero.x, target.y - hero.y) > 6.0) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[14] = def.cooldown;
+      hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({ id: nextUid('fx'), kind: 'ARCANE', x: target.x, y: target.y, radius: 1.8, ttl: 0.65, maxTtl: 0.65 });
+      damageEnemy(state, db, target, def.dmg + hero.atk * 1.25 + lvl * 24, true);
+      pushLog(state, 'COMBAT', \`«\${def.name}» поражает \${target.name}\`);
+      break;
+    }
+    case 'SKILL_G': {
+      const lvl = hero.skillLevels[15] || 0;
+      const def = db.skills[15];
+      if (lvl <= 0 || !def || hero.skillCooldowns[15] > 0 || hero.mp < def.mpCost) break;
+      const target = state.enemies
+        .filter((enemy) => enemy.hp > 0)
+        .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y))[0];
+      if (!target || Math.hypot(target.x - hero.x, target.y - hero.y) > 4.8) break;
+      const reachable = computeReachableMask(map, hero.x, hero.y);
+      const tx = Math.round(target.x), ty = Math.round(target.y);
+      const candidates: [number, number][] = [[tx,ty-1],[tx+1,ty],[tx,ty+1],[tx-1,ty]];
+      const landing = candidates
+        .filter(([x,y]) => x >= 0 && y >= 0 && x < map.w && y < map.h && map.walk[y]?.[x] === 1 && reachable[y * map.w + x] === 1)
+        .sort((a,b) => Math.hypot(a[0]-hero.x,a[1]-hero.y)-Math.hypot(b[0]-hero.x,b[1]-hero.y))[0];
+      if (!landing) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[15] = def.cooldown;
+      hero.x = landing[0];
+      hero.y = landing[1];
+      hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({ id: nextUid('fx'), kind: 'SHADOW', x: hero.x, y: hero.y, radius: 1.9, ttl: 0.7, maxTtl: 0.7 });
+      for (const enemy of [...state.enemies]) {
+        if (enemy.hp > 0 && Math.hypot(enemy.x - hero.x, enemy.y - hero.y) <= 1.8) {
+          damageEnemy(state, db, enemy, def.dmg + hero.atk * 0.7 + lvl * 18, true);
+        }
+      }
+      pushLog(state, 'COMBAT', \`«\${def.name}» — мгновенный теневой рывок\`);
+      break;
+    }
     case 'INTERACT': {
       // 1. Chest / Drop
       for (let i = state.drops.length - 1; i >= 0; i--) {
@@ -1591,6 +1657,22 @@ export function stepSimulation(
   hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
   const manaRegen = 1.8 + hero.level * 0.25 + (hero.skillLevels[11] || 0) * (db.skills[11]?.dmg ?? 2);
   hero.mp = Math.min(hero.maxMp, hero.mp + manaRegen * dt);
+
+  if ((hero.regenerationTimer || 0) > 0) {
+    hero.regenerationTimer = Math.max(0, (hero.regenerationTimer || 0) - dt);
+    hero.regenerationPulseTimer = (hero.regenerationPulseTimer || 0) - dt;
+    if (hero.regenerationPulseTimer <= 0) {
+      hero.regenerationPulseTimer = 1;
+      const regenLevel = hero.skillLevels[13] || 1;
+      const heal = Math.max(1, Math.round(hero.maxHp * (0.035 + regenLevel * 0.006)));
+      const actualHeal = Math.min(heal, hero.maxHp - hero.hp);
+      hero.hp = Math.min(hero.maxHp, hero.hp + heal);
+      state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: hero.x, y: hero.y, radius: 1.8, ttl: 0.75, maxTtl: 0.75 });
+      if (actualHeal > 0) {
+        state.floatingTexts.push({ id: nextUid('ft'), x: hero.x, y: hero.y - 0.7, text: \`+\${actualHeal} HP\`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
+      }
+    }
+  }
 
   if ((hero.blizzardTimer || 0) > 0) {
     hero.blizzardTimer = Math.max(0, (hero.blizzardTimer || 0) - dt);
