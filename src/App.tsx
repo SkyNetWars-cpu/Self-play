@@ -3,7 +3,6 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import {
 import { createInitialSimulation, stepSimulation } from './engine/rpgEngine';
 import {
   AtlasData,
