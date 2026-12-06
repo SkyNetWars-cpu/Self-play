@@ -1,6 +1,7 @@
 import {
   AdaptiveTactic,
   BotDecisionState,
+  EnemyEntity,
   GameDatabase,
   MapData,
   PortalPoint,
@@ -147,33 +148,62 @@ function findWalkableRetreatTile(
   map: MapData,
   hx: number,
   hy: number,
-  ex: number,
-  ey: number
+  threats: EnemyEntity[]
 ): [number, number] | null {
   const cx = Math.round(hx);
   const cy = Math.round(hy);
+  const nearbyThreats = threats.filter(
+    (enemy) => enemy.hp > 0 && Math.hypot(enemy.x - hx, enemy.y - hy) <= 5.5
+  );
+  if (nearbyThreats.length === 0) return null;
+
   let best: [number, number] | null = null;
   let bestScore = -Infinity;
 
+  // Search a compact ring around the hero. Candidate positions must be
+  // reachable, not merely walkable, so the dodge never asks for a wall-crossing.
   for (let dy = -3; dy <= 3; dy++) {
     for (let dx = -3; dx <= 3; dx++) {
       if (dx === 0 && dy === 0) continue;
       const nx = cx + dx;
       const ny = cy + dy;
+      const travelDistance = Math.hypot(nx - hx, ny - hy);
+      if (travelDistance < 1.15 || travelDistance > 3.65) continue;
       if (!isWalkable(map, nx, ny)) continue;
-      const distFromEnemy = Math.hypot(nx - ex, ny - ey);
-      const distFromHero = Math.hypot(nx - hx, ny - hy);
-      if (distFromHero < 1.2 || distFromHero > 3.8) continue;
-      const score = distFromEnemy - distFromHero * 0.25;
+
+      const route = findPathAStarFull(map, hx, hy, nx, ny, 100);
+      if (!route.reached || route.path.length === 0) continue;
+
+      const distances = nearbyThreats.map((enemy) => Math.hypot(nx - enemy.x, ny - enemy.y));
+      const nearestAfterDodge = Math.min(...distances);
+      const currentNearest = Math.min(
+        ...nearbyThreats.map((enemy) => Math.hypot(hx - enemy.x, hy - enemy.y))
+      );
+
+      // Give extra weight to enemies whose next melee attack is close.
+      let weightedSafety = 0;
+      for (let i = 0; i < nearbyThreats.length; i++) {
+        const enemy = nearbyThreats[i];
+        const urgency = enemy.attackCooldown <= 0.9 ? 1.8 : 1.0;
+        weightedSafety += Math.min(5, distances[i]) * urgency;
+      }
+
+      const improvesNearestThreat = nearestAfterDodge - currentNearest;
+      const routeCost = route.path.length * 0.09;
+      const score =
+        weightedSafety +
+        nearestAfterDodge * 1.4 +
+        improvesNearestThreat * 1.2 -
+        routeCost -
+        travelDistance * 0.12;
+
       if (score > bestScore) {
-        const res = findPathAStarFull(map, hx, hy, nx, ny, 80);
-        if (res.reached && res.path.length > 0) {
-          bestScore = score;
-          best = [nx, ny];
-        }
+        bestScore = score;
+        best = [nx, ny];
       }
     }
   }
+
   return best;
 }
 
@@ -510,46 +540,40 @@ export function computeHumanBotAction(
     );
   }
 
-  // 1b. COMBAT DODGE: move before an enemy's next melee strike.
-  // Enemy attacks are proximity-based in rpgEngine, so use attackCooldown as the
-  // warning window and preserve the existing pathfinding/collision rules.
-  const incomingThreat = state.enemies
+  // 1b. THREAT-AWARE DODGE.
+  // Enemies strike as soon as they are in melee range and their cooldown expires.
+  // Start moving earlier, and score escape cells against the whole nearby pack.
+  const incomingThreats = state.enemies
     .filter((enemy) => enemy.hp > 0)
     .filter((enemy) => {
       const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
-      return distance <= 2.55 && enemy.attackCooldown <= 0.55;
+      return distance <= 3.15 && (distance <= 1.55 || enemy.attackCooldown <= 0.9);
     })
     .sort((a, b) => {
       const aDistance = Math.hypot(a.x - hero.x, a.y - hero.y);
       const bDistance = Math.hypot(b.x - hero.x, b.y - hero.y);
-      return (a.attackCooldown * 2 + aDistance) - (b.attackCooldown * 2 + bDistance);
-    })[0];
+      const aUrgency = a.attackCooldown <= 0.9 ? 1 : 0;
+      const bUrgency = b.attackCooldown <= 0.9 ? 1 : 0;
+      return (bUrgency * 2 - aUrgency * 2) || aDistance - bDistance;
+    });
 
-  if (incomingThreat) {
-    const dodgeTile = findWalkableRetreatTile(
-      map,
-      hero.x,
-      hero.y,
-      incomingThreat.x,
-      incomingThreat.y
-    );
+  if (incomingThreats.length > 0) {
+    const dodgeTile = findWalkableRetreatTile(map, hero.x, hero.y, incomingThreats);
     if (dodgeTile) {
-      const dodgeStep = followGoal(
-        `dodge:${incomingThreat.uid}`,
-        dodgeTile[0],
-        dodgeTile[1],
-        120
-      );
+      const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
+      const goalTag = `dodge:${threatTag}`;
+      const dodgeStep = followGoal(goalTag, dodgeTile[0], dodgeTile[1], 180);
       if (dodgeStep) {
-        mem.escapeTimer = Math.max(mem.escapeTimer, 0.16);
+        mem.escapeTimer = Math.max(mem.escapeTimer, 0.24);
         mem.escapeKey = dodgeStep.key;
+        const names = incomingThreats.slice(0, 2).map((enemy) => enemy.name).join(' и ');
         return commitAction(
           'KITE_RETREAT',
-          `Уклоняюсь от атаки «${incomingThreat.name}»`,
-          incomingThreat.name,
+          `Уклоняюсь от угрозы: ${names}`,
+          names,
           dodgeStep.key,
           dodgeStep.path,
-          `dodge:${incomingThreat.uid}`
+          goalTag
         );
       }
     }
