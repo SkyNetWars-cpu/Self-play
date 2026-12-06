@@ -708,6 +708,8 @@ export function computeHumanBotAction(
 
   const activeResources = state.resources
     .filter((r) => !r.collected && !isBlacklisted(`res:${r.uid}`))
+    // While quest trophies are missing, ignore optional herbs and shrines.
+    .filter((r) => !needQuestItems || r.kind === 'RELIC')
     .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
   const nearestRes = activeResources[0];
   const resEnemyClearDist = mem.cachedGoalTag.startsWith('res:') ? 1.9 : 3.1;
@@ -843,6 +845,11 @@ export function computeHumanBotAction(
   }
 
   // 10. PORTAL TRAVEL TOWARD QUEST MAP OR UNVISITED MAPS
+  const questMapObjectivesIncomplete = Boolean(
+    activeQuest &&
+    activeQuest.targetMap === state.currentMapId &&
+    (state.questKills < activeQuest.killsNeeded || state.questItemsFound < state.questItemsNeeded)
+  );
   const validPortals = state.portals.filter((p) => !isBlacklisted(`portal:${p.dstMap}`));
   let targetPortal: PortalPoint | null = null;
   if (state.questTurnInReady && !questNpc && mem.portalLockTimer <= 0) {
@@ -855,7 +862,7 @@ export function computeHumanBotAction(
     if (nextHop != null) {
       targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
-  } else if (aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
+  } else if (!questMapObjectivesIncomplete && aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
     // Pick one stable destination. Never rotate the target with elapsed time:
     // doing so makes the bot circle a waypoint tree while paths keep changing.
     targetPortal = validPortals
@@ -919,7 +926,9 @@ export function computeHumanBotAction(
 
   // Fallback: use only portals leading to maps the bot has not visited.
   // Never turn around through the entry portal just because exploration ran out.
-  const fallbackPortals = validPortals.filter((p) => !state.visitedMaps.includes(p.dstMap));
+  const fallbackPortals = questMapObjectivesIncomplete
+    ? []
+    : validPortals.filter((p) => !state.visitedMaps.includes(p.dstMap));
   if (fallbackPortals.length > 0 && mem.portalLockTimer <= 0) {
     const fallbackPortal = [...fallbackPortals].sort((a, b) =>
       Math.hypot(a.x - hero.x, a.y - hero.y) -
