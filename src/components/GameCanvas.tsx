@@ -380,21 +380,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const actorScale = enemy.isBoss ? ACTOR_SCALE * 1.25 : ACTOR_SCALE;
       const actorStates = atlas.actors[enemy.actorId];
+      // Monster atlas direction order is UP, DOWN, LEFT, RIGHT.
+      // Game Direction order is UP, LEFT, DOWN, RIGHT.
+      const mobDirOffset: Record<Direction, number> = {
+        0: 0, // UP
+        1: 2, // LEFT
+        2: 1, // DOWN
+        3: 3, // RIGHT
+      };
+      const mobDir = mobDirOffset[enemy.dir];
       // The 12-state layout is the only layout with verified idle/attack/walk groups.
       // Actors with fewer states safely use their own directional idle set.
       const hasActionStates = !!actorStates && actorStates.length >= 12;
       const attackAnimTimer = enemy.attackAnimTimer ?? 0;
       const mobStateIdx = hasActionStates
         ? enemy.stunTimer > 0
-          ? enemy.dir
+          ? mobDir
           : attackAnimTimer > 0
-          ? 4 + enemy.dir
+          ? 4 + mobDir
           : enemy.isMoving
-          ? 8 + enemy.dir
-          : enemy.dir
-        : enemy.dir;
+          ? 8 + mobDir
+          : mobDir
+        : mobDir;
       const attackDuration = enemy.isBoss ? 0.5 : 0.42;
-      const attackFrameCount = actorStates?.[4 + enemy.dir]?.length ?? 1;
+      const attackFrameCount = actorStates?.[4 + mobDir]?.length ?? 1;
       const attackElapsed = Math.max(0, attackDuration - attackAnimTimer);
       const mobFrameTick = attackAnimTimer > 0
         ? (attackElapsed / attackDuration) * attackFrameCount
