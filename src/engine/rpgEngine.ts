@@ -75,7 +75,6 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   const passivePowerLvl = hero.skillLevels[8] || 0;
   const passiveAgiLvl = hero.skillLevels[9] || 0;
   const passiveMindLvl = hero.skillLevels[10] || 0;
-  const passiveBloodLvl = hero.skillLevels[11] || 0;
   const passiveBladeLvl = hero.skillLevels[12] || 0;
 
   // Passive skill values come from the original skill database descriptions.
