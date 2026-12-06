@@ -590,7 +590,16 @@ export function loadMapIntoState(
 
   const defaultX = Math.floor(map.w / 2);
   const defaultY = Math.floor(map.h / 2);
-  const [hx, hy] = findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
+  // Every route into Zapolyarye must land in its main connected area.
+  // The old reciprocal portal coordinates could resolve into an isolated ice section.
+  const [hx, hy] = safeId === 18
+    ? findNearestReachable(
+        map,
+        computeReachableMask(map, 10, 10),
+        spawnX ?? 10,
+        spawnY ?? 10
+      )
+    : findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
   state.hero.x = hx;
   state.hero.y = hy;
   state.hero.dir = 2;
