@@ -286,6 +286,7 @@ export interface GameDatabase {
 
 export interface CompanionState {
   name: string;
+  personality?: 'SCOUT';
   hero: HeroState;
   path: [number, number][];
   repathTimer: number;
