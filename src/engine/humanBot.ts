@@ -862,9 +862,10 @@ export function computeHumanBotAction(
     if (nextHop != null) {
       targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
-  } else if (!questMapObjectivesIncomplete && aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
-    // Pick one stable destination. Never rotate the target with elapsed time:
-    // doing so makes the bot circle a waypoint tree while paths keep changing.
+  } else if (!activeQuest && !questMapObjectivesIncomplete && aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
+    // Free exploration is allowed only when there is no active quest.
+    // While a quest is active, the bot must follow its route and never pick
+    // an unrelated unvisited map as a fallback destination.
     targetPortal = validPortals
       .filter((p) => !state.visitedMaps.includes(p.dstMap))
       .sort((a, b) =>
@@ -926,7 +927,7 @@ export function computeHumanBotAction(
 
   // Fallback: use only portals leading to maps the bot has not visited.
   // Never turn around through the entry portal just because exploration ran out.
-  const fallbackPortals = questMapObjectivesIncomplete
+  const fallbackPortals = activeQuest
     ? []
     : validPortals.filter((p) => !state.visitedMaps.includes(p.dstMap));
   if (fallbackPortals.length > 0 && mem.portalLockTimer <= 0) {
