@@ -911,7 +911,7 @@ export function computeHumanBotAction(
     )[0];
     const tag = `portal:${fallbackPortal.dstMap}`;
     const dPortal = Math.hypot(fallbackPortal.x - hero.x, fallbackPortal.y - hero.y);
-    if (dPortal <= 1.25) {
+    if (dPortal <= 0.7) {
       mem.portalLockTimer = 2.5;
       return commitAction('TRAVEL_PORTAL', `Перехожу -> ${fallbackPortal.dstMapName}`, fallbackPortal.dstMapName, 'INTERACT');
     }
