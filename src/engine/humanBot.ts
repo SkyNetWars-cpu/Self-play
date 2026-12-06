@@ -513,7 +513,8 @@ export function computeHumanBotAction(
   // 1b. COMBAT DODGE: move before an enemy's next melee strike.
   // Enemy attacks are proximity-based in rpgEngine, so use attackCooldown as the
   // warning window and preserve the existing pathfinding/collision rules.
-  const incomingThreat = aliveEnemies
+  const incomingThreat = state.enemies
+    .filter((enemy) => enemy.hp > 0)
     .filter((enemy) => {
       const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
       return distance <= 2.55 && enemy.attackCooldown <= 0.55;
