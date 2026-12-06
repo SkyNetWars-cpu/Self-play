@@ -842,14 +842,19 @@ export function computeHumanBotAction(
       targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
   } else if (aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
-    targetPortal =
-      validPortals.find((p) => !state.visitedMaps.includes(p.dstMap)) ||
-      validPortals[Math.floor(state.elapsedSec) % validPortals.length];
+    // Pick one stable destination. Never rotate the target with elapsed time:
+    // doing so makes the bot circle a waypoint tree while paths keep changing.
+    targetPortal = validPortals
+      .filter((p) => !state.visitedMaps.includes(p.dstMap))
+      .sort((a, b) =>
+        Math.hypot(a.x - hero.x, a.y - hero.y) -
+        Math.hypot(b.x - hero.x, b.y - hero.y)
+      )[0] || null;
   }
 
   if (targetPortal) {
     const dPortal = Math.hypot(targetPortal.x - hero.x, targetPortal.y - hero.y);
-    if (dPortal <= 1.25) {
+    if (dPortal <= 0.7) {
       mem.portalLockTimer = 2.5;
       mem.humanPauseTimer = 0.25;
       mem.cachedPath = [];
@@ -900,7 +905,10 @@ export function computeHumanBotAction(
 
   // Fallback: move through any available portal if map has nothing left to explore
   if (validPortals.length > 0 && mem.portalLockTimer <= 0) {
-    const fallbackPortal = validPortals[0];
+    const fallbackPortal = [...validPortals].sort((a, b) =>
+      Math.hypot(a.x - hero.x, a.y - hero.y) -
+      Math.hypot(b.x - hero.x, b.y - hero.y)
+    )[0];
     const tag = `portal:${fallbackPortal.dstMap}`;
     const dPortal = Math.hypot(fallbackPortal.x - hero.x, fallbackPortal.y - hero.y);
     if (dPortal <= 1.25) {
