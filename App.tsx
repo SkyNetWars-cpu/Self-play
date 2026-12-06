@@ -111,6 +111,13 @@ export default function App() {
         if (saved) {
           // Resume the last session instead of starting a new run.
           Object.assign(initial, saved.simulation);
+          // Older saves predate the companion; place the new ally beside the restored hero.
+          if (!saved.simulation.companion && initial.companion) {
+            initial.companion.hero.x = initial.hero.x - 1;
+            initial.companion.hero.y = initial.hero.y;
+            initial.companion.lastMapId = initial.currentMapId;
+            initial.companion.path = [];
+          }
           initial.phase = saved.simulation.phase === 'TITLE_MENU'
             ? 'PLAYING'
             : saved.simulation.phase;
