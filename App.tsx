@@ -3,7 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, stepSimulation } from './engine/rpgEngine';
+import { createInitialSimulation, stepSimulation, updateCompanionAI } from './engine/rpgEngine';
 import {
   AtlasData,
   GameDatabase,
@@ -111,6 +111,13 @@ export default function App() {
         if (saved) {
           // Resume the last session instead of starting a new run.
           Object.assign(initial, saved.simulation);
+          // Older saves predate the companion; place the new ally beside the restored hero.
+          if (!saved.simulation.companion && initial.companion) {
+            initial.companion.hero.x = initial.hero.x - 1;
+            initial.companion.hero.y = initial.hero.y;
+            initial.companion.lastMapId = initial.currentMapId;
+            initial.companion.path = [];
+          }
           initial.phase = saved.simulation.phase === 'TITLE_MENU'
             ? 'PLAYING'
             : saved.simulation.phase;
@@ -175,6 +182,7 @@ export default function App() {
         while (remaining > 0.0001) {
           const dt = Math.min(subStep, remaining);
           remaining -= dt;
+          updateCompanionAI(sim, assets.maps, assets.db, dt);
           const chosenKey = computeHumanBotAction(
             sim,
             assets.maps,

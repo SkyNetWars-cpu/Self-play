@@ -486,7 +486,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
     }
 
-    // 7. Hero Бурхан (verified actor 34 state table):
+    // 7. Companion ally (same verified player atlas, separate team marker).
+    if (state.companion?.hero) {
+      const ally = state.companion.hero;
+      const ax = Math.round(ally.x * TILE_PX - camX + TILE_PX / 2);
+      const ay = Math.round(ally.y * TILE_PX - camY + TILE_PX / 2);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      ctx.beginPath(); ctx.arc(ax, ay, 20, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(ax, ay, 16, 0, Math.PI * 2); ctx.stroke();
+      const dir = HERO_DIR_OFFSET[ally.dir];
+      const stateIdx = ally.animState === 'WALK' ? 4 + dir : ally.animState === 'ATTACK' ? 12 + dir : dir;
+      drawCompositeActor(ctx, atlas, 34, stateIdx, timeSec * (ally.animState === 'WALK' ? 5 : 2), ax, ay, ACTOR_SCALE * 0.96, false, true);
+      ctx.font = '600 9px "Plus Jakarta Sans", sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = '#7DD3FC'; ctx.fillText(`${state.companion.name} · Ур.${ally.level}`, ax, ay - 24);
+      ctx.fillStyle = 'rgba(9,13,20,0.85)'; ctx.fillRect(ax - 15, ay - 20, 30, 3);
+      ctx.fillStyle = '#38BDF8'; ctx.fillRect(ax - 15, ay - 20, 30 * Math.max(0, ally.hp / Math.max(1, ally.maxHp)), 3);
+    }
+
+    // 8. Hero Бурхан (verified actor 34 state table):
     // 0..3 = IDLE (2f), 4..7 = WALK/RUN (4f), 8..11 = GUARD (2f),
     // 12..15 = SWORD SLASH ATTACK (7f), 16..19 = JUMP SLAM (13f), 20..23 = CAST/THRUST (10-12f)
     {

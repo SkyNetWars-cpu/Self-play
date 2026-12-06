@@ -20,6 +20,7 @@ import {
   computeReachableMask,
   findNearestReachable,
   findNearestWalkable,
+  findPathAStarFull,
   isWalkable,
 } from './pathfinding';
 
@@ -640,6 +641,14 @@ export function loadMapIntoState(
     : findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
   state.hero.x = hx;
   state.hero.y = hy;
+  if (state.companion) {
+    const [cx, cy] = findNearestReachable(map, reachMaskForCompanion(map, hx, hy), hx - 1, hy);
+    state.companion.hero.x = cx;
+    state.companion.hero.y = cy;
+    state.companion.path = [];
+    state.companion.repathTimer = 0;
+    state.companion.lastMapId = safeId;
+  }
   state.hero.dir = 2;
   state.hero.animState = 'IDLE';
   state.hero.blizzardTimer = 0;
@@ -825,6 +834,10 @@ export function revealFogAroundHero(state: SimulationState, map: MapData): void 
   state.exploredCells[map.id] = Array.from(set);
 }
 
+function reachMaskForCompanion(map: MapData, x: number, y: number): Uint8Array {
+  return computeReachableMask(map, x, y);
+}
+
 export function createInitialSimulation(maps: MapData[], db: GameDatabase): SimulationState {
   const starterWeapon = db.items.find((i) => i.cat === 1)?.id ?? null;
   const starterArmor = db.items.find((i) => i.cat === 3)?.id ?? null;
@@ -892,6 +905,14 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
     visitedMaps: [1],
     exploredCells: {},
     hero,
+    companion: {
+      name: 'Напарник',
+      hero: { ...(JSON.parse(JSON.stringify(hero)) as HeroState), x: 8, y: 12, gold: 0, kills: 0, deaths: 0, questsCompletedCount: 0, chestsOpened: 0, herbsCollected: 0 },
+      path: [],
+      repathTimer: 0,
+      attackTimer: 0,
+      lastMapId: 1,
+    },
     enemies: [],
     drops: [],
     resources: [],
@@ -956,7 +977,7 @@ function awardXpAndCheckLevel(state: SimulationState, db: GameDatabase, xpGain: 
       ttl: 0.9,
       maxTtl: 0.9,
     });
-    pushLog(state, 'SYSTEM', `Бурхан достиг ${hero.level} уровня! Получено очко навыков.`);
+    pushLog(state, 'SYSTEM', `${hero === state.companion?.hero ? 'Напарник' : 'Бурхан'} достиг ${hero.level} уровня! Получено очко навыков.`);
     soundFx.levelUp();
   }
 }
@@ -1070,7 +1091,7 @@ function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: Enem
   }
 }
 
-function damageEnemy(
+export function damageEnemy(
   state: SimulationState,
   db: GameDatabase,
   enemy: EnemyEntity,
@@ -1621,6 +1642,85 @@ export function applyVirtualKey(
   }
 }
 
+
+export function updateCompanionAI(state: SimulationState, maps: MapData[], db: GameDatabase, dt: number): void {
+  const companion = state.companion;
+  const ally = companion?.hero;
+  const map = maps[state.currentMapId];
+  if (!companion || !ally || !map || state.phase !== 'PLAYING') return;
+  if (companion.lastMapId !== state.currentMapId) {
+    companion.lastMapId = state.currentMapId;
+    companion.path = [];
+    companion.repathTimer = 0;
+  }
+  companion.attackTimer = Math.max(0, companion.attackTimer - dt);
+  companion.repathTimer = Math.max(0, companion.repathTimer - dt);
+  ally.hp = Math.min(ally.maxHp, ally.hp + (1.2 + ally.level * 0.2) * dt);
+  ally.mp = Math.min(ally.maxMp, ally.mp + (1.4 + ally.level * 0.2) * dt);
+  ally.hurtTimer = Math.max(0, ally.hurtTimer - dt);
+  ally.animTimer = Math.max(0, ally.animTimer - dt);
+  for (let i = 0; i < ally.skillCooldowns.length; i++) ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
+
+  const target = state.enemies
+    .filter((e) => e.hp > 0 && Math.hypot(e.x - ally.x, e.y - ally.y) < 5.5)
+    .sort((a, b) => Math.hypot(a.x - ally.x, a.y - ally.y) - Math.hypot(b.x - ally.x, b.y - ally.y))[0];
+  if (target && Math.hypot(target.x - ally.x, target.y - ally.y) <= 1.55) {
+    ally.dir = dirFromDelta(target.x - ally.x, target.y - ally.y);
+    ally.animState = 'ATTACK';
+    if (companion.attackTimer <= 0) {
+      companion.attackTimer = 0.82;
+      const activeSkill = (ally.skillLevels[0] || 0) > 0 && ally.skillCooldowns[0] <= 0 && ally.mp >= (db.skills[0]?.mpCost || 20);
+      const previousHero = state.hero;
+      state.hero = ally;
+      try {
+        if (activeSkill) {
+          ally.mp -= db.skills[0]?.mpCost || 20;
+          ally.skillCooldowns[0] = db.skills[0]?.cooldown || 5;
+          damageEnemy(state, db, target, (db.skills[0]?.dmg || 35) + ally.atk * 1.15, true);
+          state.effects.push({ id: nextUid('fx'), kind: 'SLASH', x: target.x, y: target.y, radius: 1.2, ttl: 0.45, maxTtl: 0.45 });
+        } else {
+          damageEnemy(state, db, target, ally.atk * (0.9 + Math.random() * 0.2), false);
+        }
+      } finally {
+        state.hero = previousHero;
+      }
+    }
+    return;
+  }
+
+  const followDistance = Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y);
+  if (followDistance <= 1.65) {
+    ally.animState = 'IDLE';
+    return;
+  }
+  if (companion.repathTimer <= 0 || companion.path.length === 0) {
+    const route = findPathAStarFull(map, ally.x, ally.y, state.hero.x, state.hero.y, 1600);
+    companion.path = route.reached ? route.path : [];
+    companion.repathTimer = 0.38;
+  }
+  while (companion.path.length && Math.hypot(companion.path[0][0] - ally.x, companion.path[0][1] - ally.y) < 0.22) companion.path.shift();
+  const waypoint = companion.path[0];
+  if (!waypoint) return;
+  const dx = waypoint[0] - ally.x;
+  const dy = waypoint[1] - ally.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const step = Math.min(dist, 3.8 * dt);
+  const nx = ally.x + (dx / dist) * step;
+  const ny = ally.y + (dy / dist) * step;
+  if (isWalkable(map, nx, ny)) {
+    ally.x = nx; ally.y = ny;
+  } else if (isWalkable(map, nx, ally.y)) {
+    ally.x = nx;
+  } else if (isWalkable(map, ally.x, ny)) {
+    ally.y = ny;
+  } else {
+    companion.path = [];
+    companion.repathTimer = 0;
+  }
+  ally.dir = dirFromDelta(dx, dy);
+  ally.animState = 'WALK';
+}
+
 export function stepSimulation(
   state: SimulationState,
   maps: MapData[],
@@ -1766,32 +1866,48 @@ export function stepSimulation(
     const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
     if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
 
-    const dist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    const companionHero = state.companion?.hero;
+    const heroDist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    const companionDist = companionHero && companionHero.hp > 0
+      ? Math.hypot(companionHero.x - e.x, companionHero.y - e.y)
+      : Infinity;
+    const targetActor = companionDist + 0.25 < heroDist ? companionHero! : hero;
+    const dist = Math.min(heroDist, companionDist);
     if (dist < 6.2) e.aggro = true;
     else if (dist > 11) e.aggro = false;
 
     if (e.aggro) {
       if (dist <= 1.3) {
-        e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
+        e.dir = dirFromDelta(targetActor.x - e.x, targetActor.y - e.y);
         if (e.attackCooldown <= 0) {
           e.attackCooldown = e.isBoss ? 1.05 : 1.35;
           e.attackAnimTimer = e.isBoss ? 0.5 : 0.42;
           const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
-          const dmg = Math.max(2, Math.round(enemyRaw - hero.def * 0.55));
-          hero.hp = Math.max(0, hero.hp - dmg);
-          state.recentDamageTaken += dmg;
-          hero.hurtTimer = 0.22;
+          const dmg = Math.max(2, Math.round(enemyRaw - targetActor.def * 0.55));
+          targetActor.hp = Math.max(0, targetActor.hp - dmg);
+          state.recentDamageTaken += targetActor === hero ? dmg : 0;
+          targetActor.hurtTimer = 0.22;
           soundFx.hit();
           state.floatingTexts.push({
             id: nextUid('ft'),
-            x: hero.x,
-            y: hero.y - 0.6,
+            x: targetActor.x,
+            y: targetActor.y - 0.6,
             text: `-${dmg}`,
             color: '#F87171',
             ttl: 0.75,
             maxTtl: 0.75,
           });
-          if (hero.hp <= 0) {
+          if (targetActor.hp <= 0 && targetActor === companionHero) {
+            targetActor.deaths += 1;
+            targetActor.hp = Math.max(1, Math.round(targetActor.maxHp * 0.5));
+            targetActor.mp = targetActor.maxMp;
+            targetActor.lightningShieldOn = false;
+            const [respawnX, respawnY] = findNearestWalkable(map, hero.x - 1, hero.y);
+            targetActor.x = respawnX;
+            targetActor.y = respawnY;
+            state.companion.path = [];
+            pushLog(state, 'SYSTEM', 'Напарник потерял сознание и вернулся к герою.');
+          } else if (targetActor.hp <= 0) {
             hero.deaths += 1;
             pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');
             hero.hp = hero.maxHp;
@@ -1804,8 +1920,8 @@ export function stepSimulation(
         }
       } else {
         const stepSpeed = (e.isBoss ? 2.55 : 2.35) * slowMult;
-        const vx = (hero.x - e.x) / dist;
-        const vy = (hero.y - e.y) / dist;
+        const vx = (targetActor.x - e.x) / dist;
+        const vy = (targetActor.y - e.y) / dist;
         e.dir = dirFromDelta(vx, vy);
 
         const nx = e.x + vx * stepSpeed * dt;

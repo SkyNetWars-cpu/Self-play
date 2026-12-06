@@ -284,6 +284,15 @@ export interface GameDatabase {
   quests: QuestDef[];
 }
 
+export interface CompanionState {
+  name: string;
+  hero: HeroState;
+  path: [number, number][];
+  repathTimer: number;
+  attackTimer: number;
+  lastMapId: number;
+}
+
 export interface SimulationState {
   phase: GamePhase;
   elapsedSec: number;
@@ -292,6 +301,7 @@ export interface SimulationState {
   visitedMaps: number[];
   exploredCells: Record<number, string[]>;
   hero: HeroState;
+  companion: CompanionState;
   enemies: EnemyEntity[];
   drops: LootDrop[];
   resources: ResourceNode[];
