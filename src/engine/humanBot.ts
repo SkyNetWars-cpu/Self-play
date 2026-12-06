@@ -500,6 +500,50 @@ export function computeHumanBotAction(
   const hpThreshold = tactic === 'CAUTIOUS' ? 0.58 : tactic === 'BERSERK' ? 0.36 : 0.46;
   const kiteThreshold = tactic === 'CAUTIOUS' ? 0.34 : 0.22;
 
+  // 1b. COMBAT DODGE: move before an enemy's next melee strike.
+  // Enemy attacks are proximity-based in rpgEngine, so use attackCooldown as the
+  // warning window and preserve the existing pathfinding/collision rules.
+  const incomingThreat = aliveEnemies
+    .filter((enemy) => {
+      const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
+      return distance <= 2.55 && enemy.attackCooldown <= 0.55;
+    })
+    .sort((a, b) => {
+      const aDistance = Math.hypot(a.x - hero.x, a.y - hero.y);
+      const bDistance = Math.hypot(b.x - hero.x, b.y - hero.y);
+      return (a.attackCooldown * 2 + aDistance) - (b.attackCooldown * 2 + bDistance);
+    })[0];
+
+  if (incomingThreat) {
+    const dodgeTile = findWalkableRetreatTile(
+      map,
+      hero.x,
+      hero.y,
+      incomingThreat.x,
+      incomingThreat.y
+    );
+    if (dodgeTile) {
+      const dodgeStep = followGoal(
+        `dodge:${incomingThreat.uid}`,
+        dodgeTile[0],
+        dodgeTile[1],
+        120
+      );
+      if (dodgeStep) {
+        mem.escapeTimer = Math.max(mem.escapeTimer, 0.16);
+        mem.escapeKey = dodgeStep.key;
+        return commitAction(
+          'KITE_RETREAT',
+          `Уклоняюсь от атаки «${incomingThreat.name}»`,
+          incomingThreat.name,
+          dodgeStep.key,
+          dodgeStep.path,
+          `dodge:${incomingThreat.uid}`
+        );
+      }
+    }
+  }
+
   // 1. SURVIVAL: HP Potion
   if (hpRatio < hpThreshold && hero.potionCooldown <= 0 && countPotions(hero, db, 'HP') > 0) {
     return commitAction(
