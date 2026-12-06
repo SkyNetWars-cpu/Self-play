@@ -613,7 +613,8 @@ export function computeHumanBotAction(
   const hpRatio = hero.hp / Math.max(1, hero.maxHp);
   const mpRatio = hero.mp / Math.max(1, hero.maxMp);
 
-  const hpThreshold = tactic === 'CAUTIOUS' ? 0.58 : tactic === 'BERSERK' ? 0.36 : 0.46;
+  // Heal before the hero enters the lethal range; one potion restores roughly 40% max HP.
+  const hpThreshold = tactic === 'CAUTIOUS' ? 0.72 : tactic === 'BERSERK' ? 0.50 : 0.62;
   const kiteThreshold = tactic === 'CAUTIOUS' ? 0.34 : 0.22;
 
   // 1. SURVIVAL: HP Potion
@@ -633,8 +634,9 @@ export function computeHumanBotAction(
     .filter((enemy) => enemy.hp > 0)
     .filter((enemy) => {
       const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
-      // Dodge only at the actual melee strike window, not throughout pursuit.
-      return distance <= 1.45 && enemy.attackCooldown <= 0.08;
+      // Anticipate an incoming strike. Waiting until cooldown reaches zero
+      // is too late because the enemy attacks later in the same simulation step.
+      return distance <= 2.25 && enemy.attackCooldown <= 0.58;
     })
     .sort((a, b) => {
       const aDistance = Math.hypot(a.x - hero.x, a.y - hero.y);
@@ -645,7 +647,7 @@ export function computeHumanBotAction(
     });
 
   if (incomingThreats.length > 0 && mem.dodgeCooldownTimer <= 0) {
-    mem.dodgeCooldownTimer = 1.0;
+    mem.dodgeCooldownTimer = 0.78;
     const dodgeTile = findWalkableRetreatTile(map, hero.x, hero.y, incomingThreats);
     const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
     const goalTag = `dodge:${threatTag}`;
