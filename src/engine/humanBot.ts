@@ -773,6 +773,7 @@ export function computeHumanBotAction(
       mem.cachedGoalTag = '';
       mem.exploreGoal = null;
       pushLog(state, 'BOT', `Переход через портал в «${targetPortal.dstMapName}»`);
+      state.botIntent.portalDst = targetPortal.dstMap;
       return commitAction(
         'TRAVEL_PORTAL',
         `Вхожу в портал -> ${targetPortal.dstMapName}`,
@@ -822,6 +823,7 @@ export function computeHumanBotAction(
     const dPortal = Math.hypot(fallbackPortal.x - hero.x, fallbackPortal.y - hero.y);
     if (dPortal <= 1.25) {
       mem.portalLockTimer = 2.5;
+      state.botIntent.portalDst = fallbackPortal.dstMap;
       return commitAction('TRAVEL_PORTAL', `Перехожу -> ${fallbackPortal.dstMapName}`, fallbackPortal.dstMapName, 'INTERACT');
     }
     const step = followGoal(tag, fallbackPortal.x, fallbackPortal.y, 1500);

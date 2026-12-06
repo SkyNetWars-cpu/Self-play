@@ -301,6 +301,8 @@ export interface BotIntentInfo {
   lastKey: VirtualKey;
   /** Единичный вектор движения для ключа 'MOVE'. */
   moveVec: [number, number];
+  /** Карта-назначение портала, который бот хочет использовать при INTERACT (null — ближайший). */
+  portalDst: number | null;
   pathPreview: [number, number][];
 }
 

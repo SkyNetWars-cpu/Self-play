@@ -987,6 +987,7 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
       targetLabel: 'Старейшина Вита',
       lastKey: 'NONE',
       moveVec: [0, 0],
+      portalDst: null,
       pathPreview: [],
     },
     mapClearTimeSec: 0,
@@ -1732,10 +1733,26 @@ export function applyVirtualKey(
         }
       }
       // 4. Portal
-      for (const portal of state.portals) {
-        if (Math.hypot(portal.x - hero.x, portal.y - hero.y) <= 1.55) {
+      {
+        const wanted = state.botIntent.portalDst;
+        let chosen: PortalPoint | null = null;
+        let chosenD = Infinity;
+        for (const portal of state.portals) {
+          const d = Math.hypot(portal.x - hero.x, portal.y - hero.y);
+          if (d > 1.55) continue;
+          const isWanted = wanted != null && portal.dstMap === wanted;
+          if (isWanted && (chosen === null || chosen.dstMap !== wanted || d < chosenD)) {
+            chosen = portal;
+            chosenD = d;
+          } else if ((wanted == null || chosen === null || chosen.dstMap !== wanted) && d < chosenD) {
+            chosen = portal;
+            chosenD = d;
+          }
+        }
+        if (chosen) {
           soundFx.portal();
-          loadMapIntoState(state, maps, db, portal.dstMap, portal.dstX, portal.dstY);
+          state.botIntent.portalDst = null;
+          loadMapIntoState(state, maps, db, chosen.dstMap, chosen.dstX, chosen.dstY);
           return;
         }
       }
