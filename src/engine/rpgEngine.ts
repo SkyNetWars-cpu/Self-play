@@ -636,6 +636,8 @@ export function loadMapIntoState(
   state.hero.y = hy;
   state.hero.dir = 2;
   state.hero.animState = 'IDLE';
+  state.hero.blizzardTimer = 0;
+  state.hero.blizzardPulseTimer = 0;
 
   const reachMask = computeReachableMask(map, hx, hy);
 
