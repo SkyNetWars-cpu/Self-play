@@ -1902,8 +1902,9 @@ export function stepSimulation(
             targetActor.hp = Math.max(1, Math.round(targetActor.maxHp * 0.5));
             targetActor.mp = targetActor.maxMp;
             targetActor.lightningShieldOn = false;
-            targetActor.x = hero.x - 1;
-            targetActor.y = hero.y;
+            const [respawnX, respawnY] = findNearestWalkable(map, hero.x - 1, hero.y);
+            targetActor.x = respawnX;
+            targetActor.y = respawnY;
             state.companion.path = [];
             pushLog(state, 'SYSTEM', 'Напарник потерял сознание и вернулся к герою.');
           } else if (targetActor.hp <= 0) {
