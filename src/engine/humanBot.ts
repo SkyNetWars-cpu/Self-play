@@ -8,7 +8,7 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
+import { computeReachableMask, findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
 import {
   buyRecommendedSupplies,
   completeCurrentQuest,
@@ -123,27 +123,23 @@ function findNearestUnexploredCell(
   const explored = new Set(state.exploredCells[map.id] || []);
   const hx = Math.round(state.hero.x);
   const hy = Math.round(state.hero.y);
-
-  for (const stride of [2, 1]) {
-    let best: [number, number] | null = null;
-    let bestDist = Infinity;
-
-    for (let y = 1; y < map.h - 1; y += stride) {
-      for (let x = 1; x < map.w - 1; x += stride) {
-        if (map.walk[y]?.[x] !== 1) continue;
-        if (explored.has(`${x},${y}`)) continue;
-        const tag = `explore:${x},${y}`;
-        if ((mem.unreachableUntil.get(tag) || 0) > state.elapsedSec) continue;
-        const d = Math.hypot(x - hx, y - hy);
-        if (d > 2.0 && d < bestDist) {
-          bestDist = d;
-          best = [x, y];
-        }
+  // Only choose cells in the hero's connected walkable component.
+  const reachable = computeReachableMask(map, state.hero.x, state.hero.y);
+  let best: [number, number] | null = null;
+  let bestDist = Infinity;
+  for (let y = 1; y < map.h - 1; y++) {
+    for (let x = 1; x < map.w - 1; x++) {
+      if (reachable[y * map.w + x] !== 1 || explored.has(\`\${x},\${y}\`)) continue;
+      const tag = \`explore:\${x},\${y}\`;
+      if ((mem.unreachableUntil.get(tag) || 0) > state.elapsedSec) continue;
+      const dist = Math.hypot(x - hx, y - hy);
+      if (dist > 1.35 && dist < bestDist) {
+        bestDist = dist;
+        best = [x, y];
       }
     }
-    if (best) return best;
   }
-  return null;
+  return best;
 }
 
 function findWalkableRetreatTile(
@@ -275,6 +271,30 @@ function chooseBestSkillForCombat(
   hasBossNearby: boolean
 ): VirtualKey | null {
   const { hero } = state;
+
+  if (
+    (hero.skillLevels[13] || 0) > 0 &&
+    (hero.regenerationTimer || 0) <= 0 &&
+    hero.skillCooldowns[13] <= 0 &&
+    hero.mp >= (db.skills[13]?.mpCost || 38) &&
+    hero.hp <= hero.maxHp * 0.72
+  ) return 'SKILL_R';
+
+  if (
+    (hero.skillLevels[15] || 0) > 0 &&
+    hero.skillCooldowns[15] <= 0 &&
+    hero.mp >= (db.skills[15]?.mpCost || 32) &&
+    nearestDist >= 1.7 &&
+    nearestDist <= 4.8
+  ) return 'SKILL_G';
+
+  if (
+    (hero.skillLevels[14] || 0) > 0 &&
+    hero.skillCooldowns[14] <= 0 &&
+    hero.mp >= (db.skills[14]?.mpCost || 28) &&
+    nearestDist >= 2.2 &&
+    nearestDist <= 6.0
+  ) return 'SKILL_F';
 
   if (
     !hero.lightningShieldOn &&
@@ -940,13 +960,15 @@ export function computeHumanBotAction(
     mem.exploreGoal = null;
   }
 
-  const wanderKey = pickClearEscapeKey(map, hero.x, hero.y);
-  if (wanderKey !== 'NONE') {
-    mem.escapeTimer = 0.35;
-    mem.escapeKey = wanderKey;
-    return commitAction('EXPLORE_MAP', `Осматриваюсь в локации «${map.name}»`, map.name, wanderKey);
-  }
-
-  mem.humanPauseTimer = 0.25;
-  return commitAction('IDLE_THINK', `Осматриваюсь в локации «${map.name}»`, map.name, 'NONE');
+  // The reachable area is fully explored. Never wander without a target.
+  mem.exploreGoal = null;
+  mem.cachedGoalTag = '';
+  mem.cachedPath = [];
+  mem.humanPauseTimer = 0.35;
+  return commitAction(
+    'IDLE_THINK',
+    \`Локация «\${map.name}» осмотрена — ожидаю следующий маршрут\`,
+    map.name,
+    'NONE'
+  );
 }
