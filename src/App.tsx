@@ -4,6 +4,7 @@ import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
 import { createInitialSimulation, loadMapIntoState, stepSimulation } from './engine/rpgEngine';
+import { computeReachableMask } from './engine/pathfinding';
 import {
   AtlasData,
   GameDatabase,
@@ -122,7 +123,29 @@ export default function App() {
         } else {
           botMemRef.current = createBotMemory();
         }
+
+        // Repair old saves that still place the hero in Zapolyarye's isolated upper section.
+        let repairedZapolyaryeSave = false;
+        if (saved && initial.currentMapId === 18 && maps[18]?.id === 18) {
+          const questAreaMask = computeReachableMask(maps[18], 10, 10);
+          const heroX = Math.round(initial.hero.x);
+          const heroY = Math.round(initial.hero.y);
+          const heroIndex = heroY * maps[18].w + heroX;
+          if (
+            heroX < 0 || heroY < 0 ||
+            heroX >= maps[18].w || heroY >= maps[18].h ||
+            questAreaMask[heroIndex] !== 1
+          ) {
+            loadMapIntoState(initial, maps, db, 18, 10, 10);
+            botMemRef.current = createBotMemory();
+            repairedZapolyaryeSave = true;
+          }
+        }
+
         simRef.current = initial;
+        if (repairedZapolyaryeSave) {
+          writeSavedGame(initial, botMemRef.current);
+        }
         setAssets({ atlas, maps, db });
         setRenderTick((t) => t + 1);
       } catch (err) {
@@ -331,20 +354,12 @@ export default function App() {
           onSetSpeed={handleSetSpeed}
           onToggleMute={handleToggleMute}
           onRestart={handleRestart}
+          onTeleportToFirstLocation={handleTeleportToFirstLocation}
           muted={muted}
         />
       )}
 
-      {sim.currentMapId !== 1 && sim.phase !== 'TITLE_MENU' && (
-        <button
-          type="button"
-          onClick={handleTeleportToFirstLocation}
-          className="fixed z-40 right-4 bottom-4 sm:right-6 sm:bottom-6 px-4 py-3 text-sm font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 border border-amber-200/70 rounded-md shadow-xl"
-          title="Мгновенно переместить героя на первую локацию"
-        >
-          На 1-ю локацию
-        </button>
-      )}
+
 
       {/* Pause Overlay */}
       {sim.phase === 'PAUSED' && openWindow === 'NONE' && (
