@@ -1731,15 +1731,26 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
   }
 
   // The scout leaves formation to collect nearby drops and resources.
-  const drops = state.drops.filter(d => !d.isChest && Math.hypot(d.x-ally.x,d.y-ally.y) <= 9)
-    .sort((a,b) => Math.hypot(a.x-ally.x,a.y-ally.y)-Math.hypot(b.x-ally.x,b.y-ally.y));
-  const resources = state.resources.filter(r => !r.collected && Math.hypot(r.x-ally.x,r.y-ally.y) <= 9)
-    .sort((a,b) => Math.hypot(a.x-ally.x,a.y-ally.y)-Math.hypot(b.x-ally.x,b.y-ally.y));
-  const drop = drops[0], resource = resources[0];
-  let objective: {x:number;y:number;kind:'LOOT'|'RESOURCE'} | null = null;
-  if (drop && (!resource || Math.hypot(drop.x-ally.x,drop.y-ally.y) <= Math.hypot(resource.x-ally.x,resource.y-ally.y)))
-    objective = {x:drop.x,y:drop.y,kind:'LOOT'};
-  else if (resource) objective = {x:resource.x,y:resource.y,kind:'RESOURCE'};
+  const routeObjectives = buildRouteNetwork(map, ally.x, ally.y, [
+    ...state.resources.filter(r => !r.collected).map(r => ({
+      id: r.uid,
+      kind: r.kind === 'RELIC' && db.quests[state.activeQuestIdx]?.targetMap === state.currentMapId
+        ? 'QUEST_ITEM' as const : 'RESOURCE' as const,
+      x: r.x, y: r.y,
+    })),
+    ...state.drops.filter(d => !d.isChest || d.itemId !== null || d.gold > 0).map(d => ({
+      id: d.uid, kind: 'LOOT' as const, x: d.x, y: d.y,
+      urgency: d.isChest ? 3 : 0,
+    })),
+  ]);
+  const bestObjective = routeObjectives[0];
+  const drop = bestObjective?.kind === 'LOOT'
+    ? state.drops.find(d => d.uid === bestObjective.id) : undefined;
+  const resource = bestObjective?.kind === 'RESOURCE' || bestObjective?.kind === 'QUEST_ITEM'
+    ? state.resources.find(r => r.uid === bestObjective.id) : undefined;
+  const objective = bestObjective
+    ? { x: bestObjective.x, y: bestObjective.y, kind: bestObjective.kind === 'LOOT' ? 'LOOT' as const : 'RESOURCE' as const }
+    : null;
 
   let goal: {x:number;y:number;stop:number} | null = target
     ? {x:target.x,y:target.y,stop:1.15}
