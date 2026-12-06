@@ -186,6 +186,8 @@ export interface EnemyEntity {
   dir: Direction;
   hp: number;
   maxHp: number;
+  /** Set once when death rewards have been processed. */
+  deathHandled?: boolean;
   atk: number;
   def: number;
   xp: number;
