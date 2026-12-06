@@ -42,15 +42,26 @@ export function buildRouteNetwork(
   targets: RouteTarget[],
 ): PlannedRoute[] {
   if (!map || map.w <= 0 || map.h <= 0 || targets.length === 0) return [];
-  const sx = Math.max(0, Math.min(map.w - 1, Math.round(startX)));
-  const sy = Math.max(0, Math.min(map.h - 1, Math.round(startY)));
+  let sx = Math.max(0, Math.min(map.w - 1, Math.round(startX)));
+  let sy = Math.max(0, Math.min(map.h - 1, Math.round(startY)));
+  if (map.walk[sy]?.[sx] !== 1) {
+    let nearest: [number, number] | null = null, nearestD = Infinity;
+    for (let y=Math.max(0,sy-2);y<=Math.min(map.h-1,sy+2);y++) {
+      for (let x=Math.max(0,sx-2);x<=Math.min(map.w-1,sx+2);x++) {
+        if (map.walk[y]?.[x] !== 1) continue;
+        const d=(x-sx)*(x-sx)+(y-sy)*(y-sy);
+        if(d<nearestD){nearestD=d;nearest=[x,y];}
+      }
+    }
+    if (!nearest) return [];
+    [sx,sy]=nearest;
+  }
   const total = map.w * map.h;
   const start = sy * map.w + sx;
   const previous = new Int32Array(total).fill(-1);
   const distance = new Int32Array(total).fill(-1);
   const queue = new Int32Array(total);
   let head = 0, tail = 0;
-  if (map.walk[sy]?.[sx] !== 1) return [];
   queue[tail++] = start;
   distance[start] = 0;
   const dirs: [number, number][] = [[0,-1],[0,1],[-1,0],[1,0]];
@@ -77,13 +88,16 @@ export function buildRouteNetwork(
     const ty=Math.max(0,Math.min(map.h-1,Math.round(target.y)));
     let end=ty*map.w+tx;
     if(distance[end] < 0) {
-      // Resolve blocked target coordinates to the nearest reachable tile.
-      let best=-1, bestD=Infinity;
-      for(let y=0;y<map.h;y++) for(let x=0;x<map.w;x++) {
-        const k=y*map.w+x;
-        if(distance[k] < 0) continue;
-        const d=(x-tx)*(x-tx)+(y-ty)*(y-ty);
-        if(d<bestD){bestD=d;best=k;}
+      // Resolve a target only to a nearby reachable tile; never route to a
+      // random distant component when the requested target is behind a wall.
+      let best=-1, bestD=10;
+      for(let y=Math.max(0,ty-3);y<=Math.min(map.h-1,ty+3);y++) {
+        for(let x=Math.max(0,tx-3);x<=Math.min(map.w-1,tx+3);x++) {
+          const k=y*map.w+x;
+          if(distance[k] < 0) continue;
+          const d=(x-tx)*(x-tx)+(y-ty)*(y-ty);
+          if(d<bestD){bestD=d;best=k;}
+        }
       }
       end=best;
     }
