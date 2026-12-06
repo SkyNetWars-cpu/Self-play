@@ -783,6 +783,36 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           ctx.fillStyle = '#FBBF24';
           ctx.beginPath(); ctx.arc(fxX + Math.cos(a) * dist, fxY + Math.sin(a) * dist, 1.7, 0, Math.PI * 2); ctx.fill();
         }
+      } else if (fx.kind === 'ARCANE') {
+        const glow = ctx.createRadialGradient(fxX, fxY, 1, fxX, fxY, radius * 1.8);
+        glow.addColorStop(0, 'rgba(216, 180, 254, 0.9)');
+        glow.addColorStop(0.45, 'rgba(147, 51, 234, 0.45)');
+        glow.addColorStop(1, 'rgba(88, 28, 135, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * 1.8, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#E9D5FF'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * (0.35 + progress), 0, Math.PI * 2); ctx.stroke();
+        for (let i = 0; i < 10; i++) {
+          const angle = i * Math.PI * 2 / 10 + timeSec * 3;
+          const dist = radius * (0.35 + progress * 0.65);
+          ctx.fillStyle = i % 2 ? '#C084FC' : '#F3E8FF';
+          ctx.beginPath(); ctx.arc(fxX + Math.cos(angle) * dist, fxY + Math.sin(angle) * dist, 1.5 + (i % 2), 0, Math.PI * 2); ctx.fill();
+        }
+      } else if (fx.kind === 'SHADOW') {
+        ctx.strokeStyle = 'rgba(192, 132, 252, 0.9)'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.ellipse(fxX, fxY, radius * (0.35 + progress), radius * (0.2 + progress * 0.65), 0, 0, Math.PI * 2); ctx.stroke();
+        for (let i = 0; i < 12; i++) {
+          const angle = i * 2.399 + seed;
+          const dist = radius * (0.25 + progress * 0.75);
+          ctx.fillStyle = i % 2 ? 'rgba(88, 28, 135, 0.9)' : 'rgba(233, 213, 255, 0.95)';
+          ctx.beginPath(); ctx.arc(fxX + Math.cos(angle) * dist, fxY + Math.sin(angle) * dist, 1.5 + progress * 2, 0, Math.PI * 2); ctx.fill();
+        }
+      } else if (fx.kind === 'REGEN') {
+        ctx.strokeStyle = 'rgba(110, 231, 183, 0.95)'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.arc(fxX, fxY, radius * (0.45 + progress * 0.7), 0, Math.PI * 2); ctx.stroke();
+        ctx.strokeStyle = '#D1FAE5'; ctx.lineWidth = 2;
+        const cross = 4 + progress * 4;
+        ctx.beginPath(); ctx.moveTo(fxX - cross, fxY); ctx.lineTo(fxX + cross, fxY); ctx.moveTo(fxX, fxY - cross); ctx.lineTo(fxX, fxY + cross); ctx.stroke();
       } else if (fx.kind === 'HEAL') {
         ctx.strokeStyle = '#34D399';
         ctx.lineWidth = 2;
