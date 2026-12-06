@@ -551,6 +551,26 @@ export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase)
   return traded;
 }
 
+export const FINAL_MAP_ID = 44;
+const FINAL_GATE_MAP_ID = 32;
+const STORY_PORTAL_GROUP = 99;
+
+/**
+ * В исходных данных карта «Небытие» (44) не связана порталами: в оригинале переход скриптовый.
+ * Добавляем врата из «Логова орков» в Небытие и обратный портал в лагерь. Вызов идемпотентен.
+ */
+export function ensureStoryPortals(maps: MapData[]): void {
+  const gate = maps[FINAL_GATE_MAP_ID];
+  const finale = maps[FINAL_MAP_ID];
+  if (!gate || !finale) return;
+  if (!gate.portals.some((p) => p[1] === FINAL_MAP_ID)) {
+    gate.portals.push([STORY_PORTAL_GROUP, FINAL_MAP_ID, 24, 24]);
+  }
+  if (!finale.portals.some((p) => p[1] === 1)) {
+    finale.portals.push([STORY_PORTAL_GROUP, 1, 28, 30]);
+  }
+}
+
 function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
   const map = maps[mapId];
   if (!map) return [];
@@ -732,10 +752,14 @@ export function loadMapIntoState(
 
   const reachMask = computeReachableMask(map, hx, hy);
 
-  state.portals = resolvePortalsForMap(maps, safeId).map((p) => {
-    const [rx, ry] = findNearestReachable(map, reachMask, p.x, p.y);
-    return { ...p, x: rx, y: ry };
-  });
+  const finalQuestActive = state.activeQuestIdx >= db.quests.length - 1;
+  state.portals = resolvePortalsForMap(maps, safeId)
+    // Врата в Небытие открываются только на последнем задании.
+    .filter((p) => p.dstMap !== FINAL_MAP_ID || finalQuestActive)
+    .map((p) => {
+      const [rx, ry] = findNearestReachable(map, reachMask, p.x, p.y);
+      return { ...p, x: rx, y: ry };
+    });
 
   const npcs: NpcEntity[] = [];
   const isHub = [1, 3, 6, 10, 16, 20, 30].includes(safeId);
@@ -891,6 +915,7 @@ export function revealFogAroundHero(state: SimulationState, map: MapData): void 
 
 export function createInitialSimulation(maps: MapData[], db: GameDatabase): SimulationState {
   normalizeDatabase(db);
+  ensureStoryPortals(maps);
   const weakest = (cat: number): number | null => {
     const list = db.items.filter((i) => i && i.cat === cat);
     if (list.length === 0) return null;
