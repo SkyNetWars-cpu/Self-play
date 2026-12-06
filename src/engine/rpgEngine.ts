@@ -546,6 +546,8 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     hurtTimer: 0,
     wanderTimer: 1 + Math.random() * 2,
     animPhase: Math.random() * 10,
+    attackAnimTimer: 0,
+    isMoving: false,
   };
 }
 
@@ -1531,12 +1533,15 @@ export function stepSimulation(
       continue;
     }
 
-    e.animPhase += dt * 4;
+    // Animation state is driven by actual actions, not by distance/cooldown guesses.
+    e.isMoving = false;
+    e.attackAnimTimer = Math.max(0, (e.attackAnimTimer ?? 0) - dt);
     e.hurtTimer = Math.max(0, e.hurtTimer - dt);
     e.attackCooldown = Math.max(0, e.attackCooldown - dt);
 
     if (e.stunTimer > 0) {
       e.stunTimer = Math.max(0, e.stunTimer - dt);
+      e.animPhase += dt * 2;
       continue;
     }
 
@@ -1552,6 +1557,7 @@ export function stepSimulation(
         e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
         if (e.attackCooldown <= 0) {
           e.attackCooldown = e.isBoss ? 1.05 : 1.35;
+          e.attackAnimTimer = e.isBoss ? 0.5 : 0.42;
           const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
           const dmg = Math.max(2, Math.round(enemyRaw - hero.def * 0.55));
           hero.hp = Math.max(0, hero.hp - dmg);
@@ -1586,6 +1592,8 @@ export function stepSimulation(
 
         const nx = e.x + vx * stepSpeed * dt;
         const ny = e.y + vy * stepSpeed * dt;
+        const oldX = e.x;
+        const oldY = e.y;
         if (isWalkable(map, nx, ny)) {
           e.x = nx;
           e.y = ny;
@@ -1594,6 +1602,7 @@ export function stepSimulation(
         } else if (isWalkable(map, e.x, ny)) {
           e.y = ny;
         }
+        e.isMoving = Math.hypot(e.x - oldX, e.y - oldY) > 0.0005;
       }
     } else {
       e.wanderTimer -= dt;
@@ -1602,6 +1611,9 @@ export function stepSimulation(
         e.dir = Math.floor(Math.random() * 4) as Direction;
       }
     }
+
+    // Walk cycles advance only while the mob actually changes position.
+    e.animPhase += dt * (e.isMoving ? 8 : 2);
   }
 
   for (let i = state.floatingTexts.length - 1; i >= 0; i--) {
