@@ -3,6 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
+import { repairCompanionPosition, resetBrainIfIdle } from './engine/aiRecovery';
 import { createInitialSimulation, stepSimulation, updateCompanionAI } from './engine/rpgEngine';
 import {
   AtlasData,
@@ -182,6 +183,8 @@ export default function App() {
         while (remaining > 0.0001) {
           const dt = Math.min(subStep, remaining);
           remaining -= dt;
+          resetBrainIfIdle(sim, assets.maps, botMemRef.current, dt);
+          repairCompanionPosition(sim, assets.maps);
           updateCompanionAI(sim, assets.maps, assets.db, dt);
           const chosenKey = computeHumanBotAction(
             sim,
@@ -278,6 +281,25 @@ export default function App() {
         maps={assets.maps}
         renderTick={renderTick}
       />
+
+      {/* Persistent companion indicator; the ally also appears as an actor in the world. */}
+      {sim.phase !== 'TITLE_MENU' && sim.companion?.hero && (
+        <div className="fixed bottom-4 left-4 z-20 w-44 rounded-md border border-sky-400/50 bg-[#08131D]/90 px-3 py-2 shadow-lg pointer-events-none">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-sky-200">
+            <span>{sim.companion.name}</span>
+            <span>Ур. {sim.companion.hero.level}</span>
+          </div>
+          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-slate-700">
+            <div
+              className="h-full bg-sky-400"
+              style={{ width: `${Math.max(0, Math.min(100, sim.companion.hero.hp / Math.max(1, sim.companion.hero.maxHp) * 100))}%` }}
+            />
+          </div>
+          <div className="mt-1 text-[10px] text-slate-300">
+            HP {Math.round(sim.companion.hero.hp)} / {sim.companion.hero.maxHp}
+          </div>
+        </div>
+      )}
 
       {/* Full-Screen Title Menu Overlay */}
       {sim.phase === 'TITLE_MENU' && (
