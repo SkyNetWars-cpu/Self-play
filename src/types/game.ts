@@ -156,6 +156,8 @@ export interface HeroState {
   skillCooldowns: number[];
   lightningShieldOn: boolean;
   titanPowerTimer: number;
+  blizzardTimer?: number;
+  blizzardPulseTimer?: number;
   attackCooldown: number;
   potionCooldown: number;
   hurtTimer: number;
