@@ -394,8 +394,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           : enemy.dir
         : enemy.dir;
       const attackDuration = enemy.isBoss ? 0.5 : 0.42;
+      const attackFrameCount = actorStates?.[4 + enemy.dir]?.length ?? 1;
+      const attackElapsed = Math.max(0, attackDuration - attackAnimTimer);
       const mobFrameTick = attackAnimTimer > 0
-        ? Math.max(0, attackDuration - attackAnimTimer) * 12
+        ? (attackElapsed / attackDuration) * attackFrameCount
         : enemy.animPhase;
       const drewMob = drawCompositeActor(
         ctx,
