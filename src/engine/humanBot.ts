@@ -8,7 +8,8 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { computeReachableMask, findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
+import { computeReachableMask, findNextMapToward, isWalkable } from './pathfinding';
+import { buildRouteNetwork } from './routePlanner';
 import {
   buyRecommendedSupplies,
   completeCurrentQuest,
@@ -459,14 +460,24 @@ export function computeHumanBotAction(
     const targetDrifted = Math.hypot(gx - mem.cachedGoalPos[0], gy - mem.cachedGoalPos[1]) >= 1.4;
 
     if (goalChanged || mem.cachedPath.length === 0 || targetDrifted || mem.repathTimer <= 0) {
-      const res = findPathAStarFull(map, hero.x, hero.y, gx, gy, maxSteps);
-      if (!res.reached) {
+      const kind = goalTag.startsWith('enemy:') ? 'ENEMY'
+        : goalTag.startsWith('npc:') ? (state.npcs.find(n => `npc:${n.uid}` === goalTag)?.role === 'MERCHANT' ? 'MERCHANT' : 'QUEST_NPC')
+        : goalTag.startsWith('drop:') ? 'LOOT'
+        : goalTag.startsWith('res:') ? 'RESOURCE'
+        : goalTag.startsWith('portal:') ? 'PORTAL'
+        : goalTag === 'kite' || goalTag.startsWith('dodge:') ? 'DANGER'
+        : 'EXPLORE';
+      const route = buildRouteNetwork(map, hero.x, hero.y, [{
+        id: goalTag, kind, x: gx, y: gy,
+        urgency: kind === 'DANGER' ? 24 : 0,
+      }])[0];
+      if (!route) {
         blacklistTag(goalTag, 12);
         return null;
       }
       mem.cachedGoalTag = goalTag;
       mem.cachedGoalPos = [gx, gy];
-      mem.cachedPath = res.path;
+      mem.cachedPath = route.path;
       mem.repathTimer = 0.45;
     }
 
@@ -788,7 +799,7 @@ export function computeHumanBotAction(
     .filter((r) => !needQuestItems || r.kind === 'RELIC')
     .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
   const nearestRes = activeResources[0];
-  const resEnemyClearDist = mem.cachedGoalTag.startsWith('res:') ? 1.9 : 3.1;
+  const resEnemyClearDist = needQuestItems ? 2.6 : 10.5;
   if (nearestRes && (!nearestEnemy || nearestDist > resEnemyClearDist)) {
     const dRes = Math.hypot(nearestRes.x - hero.x, nearestRes.y - hero.y);
     if (dRes <= 1.4) {
@@ -808,7 +819,7 @@ export function computeHumanBotAction(
   const nearestDrop = [...state.drops]
     .filter((d) => !isBlacklisted(`drop:${d.uid}`))
     .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y))[0];
-  const dropEnemyClearDist = mem.cachedGoalTag.startsWith('drop:') ? 1.8 : 2.8;
+  const dropEnemyClearDist = mem.cachedGoalTag.startsWith('drop:') ? 2.2 : 10.5;
   if (
     nearestDrop &&
     Math.hypot(nearestDrop.x - hero.x, nearestDrop.y - hero.y) <= 10.0 &&
@@ -844,6 +855,7 @@ export function computeHumanBotAction(
   if (
     merchantNpc &&
     (needSupplies || hero.inventory.length > 10) &&
+    (!nearestEnemy || nearestDist > 11.5) &&
     hero.gold >= 80 &&
     state.elapsedSec - mem.lastShopVisitSec > 18
   ) {
