@@ -35,6 +35,7 @@ export interface HumanBotMemory {
   questWaitTimer: number;
   kiteUntil: number;
   escapeTimer: number;
+  dodgeCooldownTimer: number;
   escapeKey: VirtualKey;
   progressOrigin: [number, number];
   moveIntentTime: number;
@@ -62,6 +63,7 @@ export function createBotMemory(): HumanBotMemory {
     questWaitTimer: 0,
     kiteUntil: 0,
     escapeTimer: 0,
+    dodgeCooldownTimer: 0,
     escapeKey: 'NONE',
     progressOrigin: [0, 0],
     moveIntentTime: 0,
@@ -367,6 +369,7 @@ export function computeHumanBotAction(
   mem.repathTimer = Math.max(0, mem.repathTimer - dt);
   mem.portalLockTimer = Math.max(0, mem.portalLockTimer - dt);
   mem.escapeTimer = Math.max(0, mem.escapeTimer - dt);
+  mem.dodgeCooldownTimer = Math.max(0, (mem.dodgeCooldownTimer || 0) - dt);
   mem.reversalWindowTimer = Math.max(0, mem.reversalWindowTimer - dt);
   if (mem.reversalWindowTimer <= 0) {
     mem.reversalCount = 0;
@@ -515,7 +518,16 @@ export function computeHumanBotAction(
   const aliveEnemies = state.enemies
     .filter((e) => e.hp > 0 && !isBlacklisted(`enemy:${e.uid}`))
     .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
-  const nearestEnemy = aliveEnemies[0] || null;
+  const closestEnemy = aliveEnemies[0] || null;
+  const previousTarget = aliveEnemies.find((e) => e.uid === mem.lastTargetUid) || null;
+  const closestDist = closestEnemy ? Math.hypot(closestEnemy.x - hero.x, closestEnemy.y - hero.y) : Infinity;
+  const previousTargetDist = previousTarget ? Math.hypot(previousTarget.x - hero.x, previousTarget.y - hero.y) : Infinity;
+  // Keep attacking the same living target unless another enemy is clearly closer.
+  // This prevents rapid target switching when two mobs are side by side.
+  const nearestEnemy =
+    previousTarget && previousTargetDist <= closestDist + 0.75
+      ? previousTarget
+      : closestEnemy;
   const nearestDist = nearestEnemy ? Math.hypot(nearestEnemy.x - hero.x, nearestEnemy.y - hero.y) : Infinity;
   const nearbyPack = aliveEnemies.filter((e) => Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.0);
   const hasBossNearby = nearbyPack.some((e) => e.isBoss);
@@ -547,7 +559,8 @@ export function computeHumanBotAction(
     .filter((enemy) => enemy.hp > 0)
     .filter((enemy) => {
       const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
-      return distance <= 3.15 && (distance <= 1.55 || enemy.attackCooldown <= 0.9);
+      // Dodge only at the actual melee strike window, not throughout pursuit.
+      return distance <= 1.45 && enemy.attackCooldown <= 0.08;
     })
     .sort((a, b) => {
       const aDistance = Math.hypot(a.x - hero.x, a.y - hero.y);
@@ -557,7 +570,8 @@ export function computeHumanBotAction(
       return (bUrgency * 2 - aUrgency * 2) || aDistance - bDistance;
     });
 
-  if (incomingThreats.length > 0) {
+  if (incomingThreats.length > 0 && mem.dodgeCooldownTimer <= 0) {
+    mem.dodgeCooldownTimer = 1.0;
     const dodgeTile = findWalkableRetreatTile(map, hero.x, hero.y, incomingThreats);
     const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
     const goalTag = `dodge:${threatTag}`;
