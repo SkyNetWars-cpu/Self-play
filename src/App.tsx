@@ -3,6 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
+import {
 import { createInitialSimulation, stepSimulation } from './engine/rpgEngine';
 import {
   AtlasData,
@@ -11,6 +12,67 @@ import {
   MapData,
   SimulationState,
 } from './types/game';
+
+
+const SAVE_KEY = 'burhan-selfplay-save-v1';
+const SAVE_VERSION = 1;
+
+interface StoredGame {
+  version: number;
+  savedAt: number;
+  simulation: SimulationState;
+  botMemory: Omit<HumanBotMemory, 'unreachableUntil'> & {
+    unreachableUntil: [string, number][];
+  };
+}
+
+function readSavedGame(mapCount: number): StoredGame | null {
+  try {
+    const raw = window.localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredGame;
+    const sim = parsed?.simulation;
+    if (
+      parsed.version !== SAVE_VERSION ||
+      !sim?.hero ||
+      !Array.isArray(sim.enemies) ||
+      !Array.isArray(sim.visitedMaps) ||
+      !parsed.botMemory ||
+      !Number.isInteger(sim.currentMapId) ||
+      sim.currentMapId < 0 ||
+      sim.currentMapId >= mapCount
+    ) return null;
+    return parsed;
+  } catch (error) {
+    console.error('Не удалось прочитать сохранение Self Play:', error);
+    return null;
+  }
+}
+
+function writeSavedGame(simulation: SimulationState | null, botMemory: HumanBotMemory): void {
+  if (!simulation || simulation.phase === 'TITLE_MENU') return;
+  try {
+    const snapshot: SimulationState = {
+      ...simulation,
+      logs: simulation.logs.slice(-120),
+      floatingTexts: [],
+      effects: [],
+    };
+    const stored: StoredGame = {
+      version: SAVE_VERSION,
+      savedAt: Date.now(),
+      simulation: snapshot,
+      botMemory: {
+        ...botMemory,
+        cachedPath: botMemory.cachedPath.slice(0, 160),
+        unreachableUntil: Array.from(botMemory.unreachableUntil.entries()).slice(-300),
+      },
+    };
+    window.localStorage.setItem(SAVE_KEY, JSON.stringify(stored));
+  } catch (error) {
+    console.error('Не удалось сохранить прогресс Self Play:', error);
+  }
+}
 
 interface GameAssets {
   atlas: AtlasData;
@@ -48,8 +110,20 @@ export default function App() {
         ])) as [AtlasData, MapData[], GameDatabase];
 
         if (cancelled) return;
-        simRef.current = createInitialSimulation(maps, db);
-        botMemRef.current = createBotMemory();
+        const initial = createInitialSimulation(maps, db);
+        const saved = readSavedGame(maps.length);
+        if (saved) {
+          Object.assign(initial, saved.simulation);
+          initial.phase = saved.simulation.phase === 'TITLE_MENU' ? 'PLAYING' : saved.simulation.phase;
+          botMemRef.current = {
+            ...createBotMemory(),
+            ...saved.botMemory,
+            unreachableUntil: new Map(saved.botMemory.unreachableUntil || []),
+          };
+        } else {
+          botMemRef.current = createBotMemory();
+        }
+        simRef.current = initial;
         setAssets({ atlas, maps, db });
         setRenderTick((t) => t + 1);
       } catch (err) {
@@ -63,6 +137,24 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Persist the live simulation; this file is the actual application entry point.
+  useEffect(() => {
+    if (!assets) return;
+    const save = () => writeSavedGame(simRef.current, botMemRef.current);
+    const intervalId = window.setInterval(save, 2000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') save();
+    };
+    window.addEventListener('pagehide', save);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      save();
+      window.clearInterval(intervalId);
+      window.removeEventListener('pagehide', save);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [assets]);
 
   useEffect(() => {
     if (!assets) return;
