@@ -500,6 +500,16 @@ export function computeHumanBotAction(
   const hpThreshold = tactic === 'CAUTIOUS' ? 0.58 : tactic === 'BERSERK' ? 0.36 : 0.46;
   const kiteThreshold = tactic === 'CAUTIOUS' ? 0.34 : 0.22;
 
+  // 1. SURVIVAL: HP Potion
+  if (hpRatio < hpThreshold && hero.potionCooldown <= 0 && countPotions(hero, db, 'HP') > 0) {
+    return commitAction(
+      'HEAL_POTION',
+      `Здоровье ${Math.round(hpRatio * 100)}% — использую зелье лечения`,
+      'Лечение',
+      'POTION_HP'
+    );
+  }
+
   // 1b. COMBAT DODGE: move before an enemy's next melee strike.
   // Enemy attacks are proximity-based in rpgEngine, so use attackCooldown as the
   // warning window and preserve the existing pathfinding/collision rules.
@@ -542,16 +552,6 @@ export function computeHumanBotAction(
         );
       }
     }
-  }
-
-  // 1. SURVIVAL: HP Potion
-  if (hpRatio < hpThreshold && hero.potionCooldown <= 0 && countPotions(hero, db, 'HP') > 0) {
-    return commitAction(
-      'HEAL_POTION',
-      `Здоровье ${Math.round(hpRatio * 100)}% — использую зелье лечения`,
-      'Лечение',
-      'POTION_HP'
-    );
   }
 
   // 2. SURVIVAL: Hysteresis-locked walkable Kite Retreat
