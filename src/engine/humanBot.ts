@@ -911,7 +911,8 @@ export function computeHumanBotAction(
 
   if (targetPortal) {
     const dPortal = Math.hypot(targetPortal.x - hero.x, targetPortal.y - hero.y);
-    if (dPortal <= 0.7) {
+    // Match INTERACT's radius so the bot does not circle the exact portal center.
+    if (dPortal <= 1.25) {
       mem.portalLockTimer = 2.5;
       mem.humanPauseTimer = 0.25;
       mem.cachedPath = [];
