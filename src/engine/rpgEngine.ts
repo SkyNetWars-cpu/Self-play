@@ -14,6 +14,7 @@ import {
   ResourceNode,
   SimulationState,
   VirtualKey,
+  VisualEffect,
 } from '../types/game';
 import { soundFx } from './audio';
 import {
@@ -392,6 +393,7 @@ export function upgradeAdaptiveSkill(
       hero.skillPoints -= 1;
       recomputeHeroStats(hero, db);
       pushLog(state, 'SYSTEM', `Изучен навык «${skill.name}» (ур. ${curLvl + 1})`);
+      pushEffect(state, { kind: 'SKILL_LEARN', x: hero.x, y: hero.y, radius: 1.4, ttl: 1.1, variant: sIdx });
       soundFx.levelUp();
       return true;
     }
@@ -461,6 +463,7 @@ export function usePotion(
       ttl: 1.0,
       maxTtl: 1.0,
     });
+    pushEffect(state, { kind: 'MANA', x: hero.x, y: hero.y, radius: 0.9, ttl: 0.7 });
   }
 
   hero.potionCooldown = 2.3;
@@ -889,6 +892,7 @@ export function loadMapIntoState(
   state.effects = [];
   state.floatingTexts = [];
   state.zones = [];
+  pushEffect(state, { kind: 'PORTAL', x: state.hero.x, y: state.hero.y, radius: 1.4, ttl: 0.8 });
 
   revealFogAroundHero(state, map);
   pushLog(state, 'SYSTEM', `Вход в локацию: ${map.name}`);
@@ -1186,6 +1190,15 @@ export function mitigatedDamage(raw: number, def: number): number {
   return Math.max(r * 0.06, (r * r) / (r + Math.max(0, def) * 0.7));
 }
 
+/** Добавляет визуальный эффект; список ограничен, чтобы при массовых боях не копились тысячи частиц. */
+export function pushEffect(
+  state: SimulationState,
+  fx: Omit<VisualEffect, 'id' | 'maxTtl'> & { maxTtl?: number }
+): void {
+  if (state.effects.length > 140) state.effects.splice(0, state.effects.length - 140);
+  state.effects.push({ ...fx, id: nextUid('fx'), maxTtl: fx.maxTtl ?? fx.ttl });
+}
+
 export function isEnemyAlive(e: EnemyEntity): boolean {
   return e.hp > 0 && e.deathTimer <= 0;
 }
@@ -1223,6 +1236,16 @@ function damageEnemy(
     color: isCrit ? '#F59E0B' : isSkill ? '#38BDF8' : '#F8FAFC',
     ttl: 0.85,
     maxTtl: 0.85,
+  });
+
+  pushEffect(state, {
+    kind: isCrit ? 'CRIT_BURST' : 'HIT_SPARK',
+    x: enemy.x,
+    y: enemy.y - 0.15,
+    radius: isCrit ? 0.9 : 0.55,
+    ttl: isCrit ? 0.38 : 0.26,
+    angle: Math.atan2(enemy.y - hero.y, enemy.x - hero.x),
+    variant: isSkill ? 1 : 0,
   });
 
   if (isCrit) soundFx.crit();
@@ -1586,15 +1609,7 @@ export function applyVirtualKey(
       hero.titanPowerTimer = 14 + lvl * 2;
       recomputeHeroStats(hero, db);
       soundFx.spell();
-      state.effects.push({
-        id: nextUid('fx'),
-        kind: 'LEVEL_UP',
-        x: hero.x,
-        y: hero.y,
-        radius: 1.3,
-        ttl: 0.6,
-        maxTtl: 0.6,
-      });
+      pushEffect(state, { kind: 'TITAN', x: hero.x, y: hero.y, radius: 1.8, ttl: 0.9 });
       pushLog(state, 'COMBAT', `Активирована «${def.name}» (+42% АТК)`);
       break;
     }
@@ -1654,18 +1669,14 @@ export function applyVirtualKey(
       const lineLen = 7.0;
       const ux = (target.x - hero.x) / Math.max(0.001, bestD);
       const uy = (target.y - hero.y) / Math.max(0.001, bestD);
-      // Визуально — серия вспышек вдоль линии выстрела.
-      for (let k = 1; k <= 4; k++) {
-        state.effects.push({
-          id: nextUid('fx'),
-          kind: 'ICE_LANCE',
-          x: hero.x + ux * (lineLen * k) / 4,
-          y: hero.y + uy * (lineLen * k) / 4,
-          radius: 0.9,
-          ttl: 0.4 + k * 0.04,
-          maxTtl: 0.4 + k * 0.04,
-        });
-      }
+      pushEffect(state, {
+        kind: 'ICE_LANCE',
+        x: hero.x,
+        y: hero.y,
+        radius: lineLen,
+        ttl: 0.55,
+        angle: Math.atan2(uy, ux),
+      });
       // «Пробивает врагов по прямой линии»: урон получают все на линии выстрела.
       const lanceDmg = def.dmg * 0.5 + hero.atk * 1.0 + lvl * 14;
       for (const e of [...state.enemies]) {
@@ -1687,6 +1698,13 @@ export function applyVirtualKey(
       if (lvl <= 0 || hero.skillCooldowns[4] > 0) break;
       hero.lightningShieldOn = !hero.lightningShieldOn;
       hero.skillCooldowns[4] = 3.0;
+      pushEffect(state, {
+        kind: hero.lightningShieldOn ? 'SHIELD_ON' : 'SHIELD_OFF',
+        x: hero.x,
+        y: hero.y,
+        radius: 1.5,
+        ttl: 0.7,
+      });
       soundFx.spell();
       pushLog(state, 'COMBAT', hero.lightningShieldOn ? 'Включён «Щит молний»' : 'Отключён «Щит молний»');
       break;

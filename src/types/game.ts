@@ -264,12 +264,32 @@ export interface FloatingText {
 
 export interface VisualEffect {
   id: string;
-  kind: 'SLASH' | 'AVALANCHE' | 'FIRE_NOVA' | 'ICE_LANCE' | 'LIGHTNING' | 'BLIZZARD' | 'LEVEL_UP' | 'HEAL';
+  kind:
+    | 'SLASH'
+    | 'AVALANCHE'
+    | 'FIRE_NOVA'
+    | 'ICE_LANCE'
+    | 'LIGHTNING'
+    | 'BLIZZARD'
+    | 'LEVEL_UP'
+    | 'HEAL'
+    | 'MANA'
+    | 'TITAN'
+    | 'SHIELD_ON'
+    | 'SHIELD_OFF'
+    | 'HIT_SPARK'
+    | 'CRIT_BURST'
+    | 'PORTAL'
+    | 'SKILL_LEARN';
   x: number;
   y: number;
   radius: number;
   ttl: number;
   maxTtl: number;
+  /** Направление эффекта в радианах (для ледяной стрелы и взмаха). */
+  angle?: number;
+  /** Индекс умения для SKILL_LEARN либо произвольный вариант оформления. */
+  variant?: number;
 }
 
 /** Постоянная зона урона (например, «Ледяное поле», действует несколько секунд). */
