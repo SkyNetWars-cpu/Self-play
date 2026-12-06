@@ -65,7 +65,8 @@ export function itemPowerScore(item: ItemDef): number {
     item.agi * 2.0 +
     item.hp * 0.14 +
     item.mp * 0.08 +
-    item.lifesteal * 4.5
+    item.lifesteal * 4.5 +
+    (item.critBonus || 0) * 2.0
   );
 }
 
@@ -92,6 +93,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   let bonusAtk = 0;
   let bonusDef = 0;
   let lifesteal = 0;
+  let bonusCritChance = 0;
 
   const equippedIds = [
     hero.equipment.weapon,
@@ -114,6 +116,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
     bonusAtk += item.atk;
     bonusDef += item.def;
     lifesteal += item.lifesteal;
+    bonusCritChance += item.critBonus || 0;
   }
 
   const totalStr = hero.baseStr + bonusStr;
@@ -132,7 +135,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   const titanAttackMultiplier = 1 + ((db.skills[1]?.dmg ?? 75) / 100);
   hero.atk = Math.round(rawAtk * (hero.titanPowerTimer > 0 ? titanAttackMultiplier : 1));
   hero.def = Math.round(armoredDef);
-  hero.critChance = Math.min(100, Math.round(8 + totalAgi * 0.45 + passiveBladeLvl * (db.skills[12]?.dmg ?? 5)));
+  hero.critChance = Math.min(100, Math.round(8 + totalAgi * 0.45 + passiveBladeLvl * (db.skills[12]?.dmg ?? 5) + bonusCritChance));
   hero.lifesteal = Math.min(35, lifesteal);
 
   if (hero.maxHp > prevMaxHp) {
