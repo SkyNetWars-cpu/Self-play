@@ -188,6 +188,8 @@ export interface EnemyEntity {
   hurtTimer: number;
   wanderTimer: number;
   animPhase: number;
+  attackAnimTimer: number;
+  isMoving: boolean;
 }
 
 export interface LootDrop {
