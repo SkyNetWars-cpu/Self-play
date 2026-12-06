@@ -1731,7 +1731,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
   }
 
   // The scout leaves formation to collect nearby drops and resources.
-  const routeObjectives = buildRouteNetwork(map, ally.x, ally.y, [
+  const routeObjectives = target ? [] : buildRouteNetwork(map, ally.x, ally.y, [
     ...state.resources.filter(r => !r.collected).map(r => ({
       id: r.uid,
       kind: r.kind === 'RELIC' && db.quests[state.activeQuestIdx]?.targetMap === state.currentMapId
@@ -1744,10 +1744,6 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
     })),
   ]);
   const bestObjective = routeObjectives[0];
-  const drop = bestObjective?.kind === 'LOOT'
-    ? state.drops.find(d => d.uid === bestObjective.id) : undefined;
-  const resource = bestObjective?.kind === 'RESOURCE' || bestObjective?.kind === 'QUEST_ITEM'
-    ? state.resources.find(r => r.uid === bestObjective.id) : undefined;
   const objective = bestObjective
     ? { x: bestObjective.x, y: bestObjective.y, kind: bestObjective.kind === 'LOOT' ? 'LOOT' as const : 'RESOURCE' as const }
     : null;
