@@ -12,6 +12,7 @@ import {
   GameWindow,
   MapData,
   SimulationState,
+  VirtualKey,
 } from './types/game';
 
 
@@ -187,6 +188,13 @@ export default function App() {
     let rafId = 0;
     let lastTime = performance.now();
     let uiAccum = 0;
+    // Expensive planning is deliberately decoupled from the 35 ms simulation
+    // substeps. Rebuilding full-map BFS trees several times per rendered frame
+    // was freezing the browser even at normal playback speed.
+    let botThinkElapsed = 0;
+    let companionThinkElapsed = 0;
+    let recoveryElapsed = 0;
+    let currentBotKey: VirtualKey = 'NONE';
 
     const frame = (now: number) => {
       const rawDt = Math.min(0.08, Math.max(0.001, (now - lastTime) / 1000));
@@ -201,20 +209,39 @@ export default function App() {
         while (remaining > 0.0001) {
           const dt = Math.min(subStep, remaining);
           remaining -= dt;
-          // Run recovery and companion logic in the real simulation loop.
-          // These were previously present only in the unused root App.tsx.
-          repairCompanionPosition(sim, assets.maps);
-          updateCompanionAI(sim, assets.maps, assets.db, dt);
-          resetBrainIfIdle(sim, assets.maps, botMemRef.current, dt);
+          botThinkElapsed += dt;
+          companionThinkElapsed += dt;
+          recoveryElapsed += dt;
 
-          const chosenKey = computeHumanBotAction(
-            sim,
-            assets.maps,
-            assets.db,
-            botMemRef.current,
-            dt
-          );
-          stepSimulation(sim, assets.maps, assets.db, dt, chosenKey);
+          // The hero planner and companion planner both perform map-wide BFS.
+          // Run them at a bounded decision rate, not once per physics substep.
+          if (recoveryElapsed >= 0.5) {
+            repairCompanionPosition(sim, assets.maps);
+            resetBrainIfIdle(sim, assets.maps, botMemRef.current, recoveryElapsed);
+            recoveryElapsed = 0;
+          }
+          if (companionThinkElapsed >= 0.14) {
+            updateCompanionAI(sim, assets.maps, assets.db, companionThinkElapsed);
+            companionThinkElapsed = 0;
+          }
+          if (botThinkElapsed >= 0.14) {
+            currentBotKey = computeHumanBotAction(
+              sim,
+              assets.maps,
+              assets.db,
+              botMemRef.current,
+              botThinkElapsed
+            );
+            botThinkElapsed = 0;
+          }
+
+          stepSimulation(sim, assets.maps, assets.db, dt, currentBotKey);
+          // Skills/interactions are edge-triggered; only movement persists
+          // between planner decisions.
+          if (currentBotKey !== 'UP' && currentBotKey !== 'DOWN' &&
+              currentBotKey !== 'LEFT' && currentBotKey !== 'RIGHT') {
+            currentBotKey = 'NONE';
+          }
         }
 
         uiAccum += rawDt;
