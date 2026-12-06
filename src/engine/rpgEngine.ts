@@ -1866,32 +1866,47 @@ export function stepSimulation(
     const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
     if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
 
-    const dist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    const companionHero = state.companion?.hero;
+    const heroDist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    const companionDist = companionHero && companionHero.hp > 0
+      ? Math.hypot(companionHero.x - e.x, companionHero.y - e.y)
+      : Infinity;
+    const targetActor = companionDist + 0.25 < heroDist ? companionHero! : hero;
+    const dist = Math.min(heroDist, companionDist);
     if (dist < 6.2) e.aggro = true;
     else if (dist > 11) e.aggro = false;
 
     if (e.aggro) {
       if (dist <= 1.3) {
-        e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
+        e.dir = dirFromDelta(targetActor.x - e.x, targetActor.y - e.y);
         if (e.attackCooldown <= 0) {
           e.attackCooldown = e.isBoss ? 1.05 : 1.35;
           e.attackAnimTimer = e.isBoss ? 0.5 : 0.42;
           const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
-          const dmg = Math.max(2, Math.round(enemyRaw - hero.def * 0.55));
-          hero.hp = Math.max(0, hero.hp - dmg);
-          state.recentDamageTaken += dmg;
-          hero.hurtTimer = 0.22;
+          const dmg = Math.max(2, Math.round(enemyRaw - targetActor.def * 0.55));
+          targetActor.hp = Math.max(0, targetActor.hp - dmg);
+          state.recentDamageTaken += targetActor === hero ? dmg : 0;
+          targetActor.hurtTimer = 0.22;
           soundFx.hit();
           state.floatingTexts.push({
             id: nextUid('ft'),
-            x: hero.x,
-            y: hero.y - 0.6,
+            x: targetActor.x,
+            y: targetActor.y - 0.6,
             text: `-${dmg}`,
             color: '#F87171',
             ttl: 0.75,
             maxTtl: 0.75,
           });
-          if (hero.hp <= 0) {
+          if (targetActor.hp <= 0 && targetActor === companionHero) {
+            targetActor.deaths += 1;
+            targetActor.hp = Math.max(1, Math.round(targetActor.maxHp * 0.5));
+            targetActor.mp = targetActor.maxMp;
+            targetActor.lightningShieldOn = false;
+            targetActor.x = hero.x - 1;
+            targetActor.y = hero.y;
+            state.companion.path = [];
+            pushLog(state, 'SYSTEM', 'Напарник потерял сознание и вернулся к герою.');
+          } else if (targetActor.hp <= 0) {
             hero.deaths += 1;
             pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');
             hero.hp = hero.maxHp;
@@ -1904,8 +1919,8 @@ export function stepSimulation(
         }
       } else {
         const stepSpeed = (e.isBoss ? 2.55 : 2.35) * slowMult;
-        const vx = (hero.x - e.x) / dist;
-        const vy = (hero.y - e.y) / dist;
+        const vx = (targetActor.x - e.x) / dist;
+        const vy = (targetActor.y - e.y) / dist;
         e.dir = dirFromDelta(vx, vy);
 
         const nx = e.x + vx * stepSpeed * dt;
