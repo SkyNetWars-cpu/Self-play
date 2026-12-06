@@ -7,13 +7,15 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
+import { findNextMapToward, findPathAStarFull, isWalkable, smoothPath } from './pathfinding';
 import {
   buyRecommendedSupplies,
   completeCurrentQuest,
   countPotions,
   dirFromDelta,
   equipBestFromInventory,
+  isEnemyAlive,
+  isMovementKey,
   pushLog,
   upgradeAdaptiveSkill,
 } from './rpgEngine';
@@ -38,6 +40,7 @@ export interface HumanBotMemory {
   progressOrigin: [number, number];
   moveIntentTime: number;
   lastMoveKey: VirtualKey;
+  lastMoveVec: [number, number];
   lastGoalTag: string;
   reversalCount: number;
   reversalWindowTimer: number;
@@ -65,6 +68,7 @@ export function createBotMemory(): HumanBotMemory {
     progressOrigin: [0, 0],
     moveIntentTime: 0,
     lastMoveKey: 'NONE',
+    lastMoveVec: [0, 0],
     lastGoalTag: '',
     reversalCount: 0,
     reversalWindowTimer: 0,
@@ -73,16 +77,15 @@ export function createBotMemory(): HumanBotMemory {
 }
 
 function isMoveKey(k: VirtualKey): boolean {
-  return k === 'UP' || k === 'DOWN' || k === 'LEFT' || k === 'RIGHT';
+  return isMovementKey(k);
 }
 
-function isOppositeMoveKey(a: VirtualKey, b: VirtualKey): boolean {
-  return (
-    (a === 'LEFT' && b === 'RIGHT') ||
-    (a === 'RIGHT' && b === 'LEFT') ||
-    (a === 'UP' && b === 'DOWN') ||
-    (a === 'DOWN' && b === 'UP')
-  );
+/** Движение «назад»: вектор почти противоположен предыдущему. */
+function isReversal(a: [number, number], b: [number, number]): boolean {
+  const la = Math.hypot(a[0], a[1]);
+  const lb = Math.hypot(b[0], b[1]);
+  if (la < 1e-6 || lb < 1e-6) return false;
+  return (a[0] * b[0] + a[1] * b[1]) / (la * lb) < -0.7;
 }
 
 function pickClearEscapeKey(map: MapData, x: number, y: number): VirtualKey {
@@ -329,6 +332,7 @@ export function computeHumanBotAction(
     mem.moveIntentTime = 0;
     mem.reversalCount = 0;
     mem.lastMoveKey = 'NONE';
+    mem.lastMoveVec = [0, 0];
     mem.progressOrigin = [hero.x, hero.y];
     mem.unreachableUntil.clear();
   }
@@ -367,22 +371,13 @@ export function computeHumanBotAction(
     }
   };
 
-  const steerTowardTile = (tx: number, ty: number): VirtualKey | null => {
+  /** Единичный вектор к точке; null, если мы уже на месте. */
+  const steerTowardTile = (tx: number, ty: number): [number, number] | null => {
     const dx = tx - hero.x;
     const dy = ty - hero.y;
-    if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) return null;
-
-    if (Math.abs(dx) >= 0.14 && Math.abs(dy) >= 0.14) {
-      const canX = isWalkable(map, hero.x + Math.sign(dx) * 0.24, hero.y);
-      const canY = isWalkable(map, hero.x, hero.y + Math.sign(dy) * 0.24);
-      if (canX && !canY) return dx > 0 ? 'RIGHT' : 'LEFT';
-      if (canY && !canX) return dy > 0 ? 'DOWN' : 'UP';
-    }
-
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      return dx >= 0 ? 'RIGHT' : 'LEFT';
-    }
-    return dy >= 0 ? 'DOWN' : 'UP';
+    const len = Math.hypot(dx, dy);
+    if (len < 0.08) return null;
+    return [dx / len, dy / len];
   };
 
   const followGoal = (
@@ -390,7 +385,7 @@ export function computeHumanBotAction(
     gx: number,
     gy: number,
     maxSteps = 1200
-  ): { key: VirtualKey; path: [number, number][] } | null => {
+  ): { key: VirtualKey; vec: [number, number]; path: [number, number][] } | null => {
     if (isBlacklisted(goalTag)) return null;
 
     const goalChanged = mem.cachedGoalTag !== goalTag;
@@ -404,7 +399,8 @@ export function computeHumanBotAction(
       }
       mem.cachedGoalTag = goalTag;
       mem.cachedGoalPos = [gx, gy];
-      mem.cachedPath = res.path;
+      // Убираем «лесенку» из 4-связного пути: герой идёт по прямым, а не зигзагом.
+      mem.cachedPath = smoothPath(map, hero.x, hero.y, res.path);
       mem.repathTimer = 0.45;
     }
 
@@ -413,15 +409,11 @@ export function computeHumanBotAction(
       path.shift();
     }
 
-    if (path.length === 0) {
-      const key = steerTowardTile(gx, gy);
-      return key ? { key, path: [[gx, gy]] } : null;
-    }
-
-    const [tx, ty] = path[0];
-    const key = steerTowardTile(tx, ty);
-    if (!key) return null;
-    return { key, path };
+    const [tx, ty] = path.length > 0 ? path[0] : [gx, gy];
+    const vec = steerTowardTile(tx, ty);
+    if (!vec) return null;
+    state.botIntent.moveVec = vec;
+    return { key: 'MOVE', vec, path: path.length > 0 ? path : [[gx, gy]] };
   };
 
   const commitAction = (
@@ -435,12 +427,23 @@ export function computeHumanBotAction(
     let finalKey = key;
 
     if (isMoveKey(finalKey)) {
-      if (goalTag === mem.lastGoalTag && isOppositeMoveKey(finalKey, mem.lastMoveKey) && mem.reversalWindowTimer > 0) {
+      const curVec: [number, number] =
+        finalKey === 'MOVE'
+          ? state.botIntent.moveVec
+          : finalKey === 'UP'
+          ? [0, -1]
+          : finalKey === 'DOWN'
+          ? [0, 1]
+          : finalKey === 'LEFT'
+          ? [-1, 0]
+          : [1, 0];
+      if (goalTag === mem.lastGoalTag && isReversal(curVec, mem.lastMoveVec) && mem.reversalWindowTimer > 0) {
         mem.reversalCount += 1;
-      } else if (!isOppositeMoveKey(finalKey, mem.lastMoveKey)) {
+      } else if (!isReversal(curVec, mem.lastMoveVec)) {
         mem.reversalCount = Math.max(0, mem.reversalCount - 1);
       }
       mem.lastMoveKey = finalKey;
+      mem.lastMoveVec = curVec;
       mem.lastGoalTag = goalTag;
       mem.reversalWindowTimer = 0.85;
       mem.moveIntentTime += dt;
@@ -483,7 +486,7 @@ export function computeHumanBotAction(
   };
 
   const aliveEnemies = state.enemies
-    .filter((e) => e.hp > 0 && !isBlacklisted(`enemy:${e.uid}`))
+    .filter((e) => isEnemyAlive(e) && !isBlacklisted(`enemy:${e.uid}`))
     .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
   const nearestEnemy = aliveEnemies[0] || null;
   const nearestDist = nearestEnemy ? Math.hypot(nearestEnemy.x - hero.x, nearestEnemy.y - hero.y) : Infinity;

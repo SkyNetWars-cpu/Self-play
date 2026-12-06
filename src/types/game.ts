@@ -10,6 +10,7 @@ export type VirtualKey =
   | 'DOWN'
   | 'LEFT'
   | 'RIGHT'
+  | 'MOVE' // плавное движение по вектору botIntent.moveVec
   | 'ATTACK'
   | 'SKILL_1'
   | 'SKILL_3'
@@ -132,6 +133,8 @@ export interface HeroState {
   dir: Direction;
   animState: 'IDLE' | 'WALK' | 'ATTACK' | 'CAST' | 'HURT';
   animTimer: number;
+  /** Фаза шага: растёт пропорционально пройденному пути, а не времени (ноги не «топчутся» на месте). */
+  walkPhase: number;
   level: number;
   xp: number;
   xpNext: number;
@@ -188,6 +191,24 @@ export interface EnemyEntity {
   hurtTimer: number;
   wanderTimer: number;
   animPhase: number;
+  /** Куда смотрит моб по горизонтали: спрайты мобов боковые (вправо/влево). */
+  faceRight: boolean;
+  animState: 'IDLE' | 'WALK' | 'ATTACK' | 'HURT' | 'DEAD';
+  /** Фаза шага моба (по пройденному пути). */
+  walkPhase: number;
+  /** Секунды до момента, когда замах атаки нанесёт урон (0 — атаки нет). */
+  attackWindup: number;
+  /** Секунды проигрывания анимации атаки. */
+  attackAnim: number;
+  /** Секунды, оставшиеся до удаления трупа (анимация смерти); 0 — моб жив. */
+  deathTimer: number;
+  wanderTarget: [number, number] | null;
+  path: [number, number][];
+  repathTimer: number;
+  /** Моб потерял героя и возвращается к точке спавна. */
+  returning: boolean;
+  /** Время с последнего продвижения — для выхода из застреваний. */
+  stuckTimer: number;
 }
 
 export interface LootDrop {
@@ -249,6 +270,19 @@ export interface VisualEffect {
   maxTtl: number;
 }
 
+/** Постоянная зона урона (например, «Ледяное поле», действует несколько секунд). */
+export interface DamageZone {
+  id: string;
+  kind: 'BLIZZARD';
+  x: number;
+  y: number;
+  radius: number;
+  ttl: number;
+  tickTimer: number;
+  tickInterval: number;
+  dmg: number;
+}
+
 export interface LogEntry {
   id: string;
   timeStr: string;
@@ -263,6 +297,8 @@ export interface BotIntentInfo {
   thought: string;
   targetLabel: string;
   lastKey: VirtualKey;
+  /** Единичный вектор движения для ключа 'MOVE'. */
+  moveVec: [number, number];
   pathPreview: [number, number][];
 }
 
@@ -288,6 +324,7 @@ export interface SimulationState {
   portals: PortalPoint[];
   floatingTexts: FloatingText[];
   effects: VisualEffect[];
+  zones: DamageZone[];
   activeQuestIdx: number;
   questAccepted: boolean;
   questKills: number;

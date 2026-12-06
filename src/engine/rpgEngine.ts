@@ -17,9 +17,12 @@ import {
 } from '../types/game';
 import { soundFx } from './audio';
 import {
+  canStepTo,
   computeReachableMask,
   findNearestReachable,
   findNearestWalkable,
+  findPathAStarFull,
+  hasLineOfSight,
   isWalkable,
 } from './pathfinding';
 
@@ -57,10 +60,23 @@ export function pushLog(
   state.logs = [entry, ...state.logs].slice(0, 80);
 }
 
+/**
+ * В оригинальных данных у оружия (cat 1) поле `def` — это верхняя граница урона (atk — нижняя),
+ * а не защита. Раньше оно ошибочно прибавлялось к защите героя.
+ */
+export function weaponDamageRange(item: ItemDef): [number, number] {
+  const lo = Math.min(item.atk, item.def);
+  const hi = Math.max(item.atk, item.def);
+  return [lo, hi];
+}
+
 export function itemPowerScore(item: ItemDef): number {
+  const isWeapon = item.cat === 1;
+  const atk = isWeapon ? (weaponDamageRange(item)[0] + weaponDamageRange(item)[1]) / 2 : item.atk;
+  const def = isWeapon ? 0 : item.def;
   return (
-    item.atk * 2.2 +
-    item.def * 1.8 +
+    atk * 2.2 +
+    def * 1.8 +
     item.str * 2.5 +
     item.agi * 2.0 +
     item.hp * 0.14 +
@@ -69,22 +85,62 @@ export function itemPowerScore(item: ItemDef): number {
   );
 }
 
-export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
-  const passiveArmorLvl = hero.skillLevels[6] || 0;
-  const passivePotLvl = hero.skillLevels[7] || 0;
-  const passivePowerLvl = hero.skillLevels[8] || 0;
-  const passiveAgiLvl = hero.skillLevels[9] || 0;
-  const passiveMindLvl = hero.skillLevels[10] || 0;
-  const passiveBloodLvl = hero.skillLevels[11] || 0;
-  const passiveBladeLvl = hero.skillLevels[12] || 0;
+/** Диапазон требуемых уровней по категориям: [от, до]. */
+const REQ_LEVEL_RANGE: Record<number, [number, number]> = {
+  1: [1, 40], // оружие
+  2: [1, 40], // шлемы
+  3: [1, 40], // доспехи
+  4: [1, 40], // сапоги
+  5: [3, 42], // пояса
+  6: [8, 45], // амулеты
+  7: [1, 45], // руны
+};
 
-  let bonusHp = passivePotLvl * 26;
-  let bonusMp = passiveMindLvl * 18;
-  let bonusStr = passivePowerLvl * 3;
-  let bonusAgi = passiveAgiLvl * 3;
-  let bonusAtk = passiveBladeLvl * 5;
-  let bonusDef = passiveArmorLvl * 4;
-  let lifesteal = passiveBloodLvl * 2;
+/**
+ * В исходной базе у всех предметов reqLevel = 1, из-за чего герой с первого же уровня мог
+ * купить/надеть снаряжение конца игры и убивал всё с одного удара.
+ * Расставляем требуемый уровень по рангу силы предмета внутри категории. Вызов идемпотентен.
+ */
+export function normalizeDatabase(db: GameDatabase): GameDatabase {
+  const flagged = db as GameDatabase & { __normalized?: boolean };
+  if (flagged.__normalized) return db;
+  flagged.__normalized = true;
+
+  for (const cat of Object.keys(REQ_LEVEL_RANGE).map(Number)) {
+    const [lo, hi] = REQ_LEVEL_RANGE[cat];
+    const items = db.items
+      .filter((it) => it && it.cat === cat)
+      .sort((a, b) => (cat === 7 ? a.price - b.price : itemPowerScore(a) - itemPowerScore(b)) || a.id - b.id);
+    const n = items.length;
+    items.forEach((it, rank) => {
+      it.reqLevel = n <= 1 ? lo : Math.round(lo + ((hi - lo) * rank) / (n - 1));
+    });
+  }
+  return db;
+}
+
+/** Прирост маны в секунду: базовая регенерация + пассив «Кровь мага». */
+export function heroManaRegen(hero: HeroState): number {
+  return 1.8 + hero.level * 0.25 + (hero.skillLevels[11] || 0) * 1.2;
+}
+
+export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
+  const passiveArmorLvl = hero.skillLevels[6] || 0; // Природная броня: +20% защиты за уровень
+  const passivePotLvl = hero.skillLevels[7] || 0; // Скрытый потенциал: +2 к силе/ловкости/интеллекту за уровень
+  const passivePowerLvl = hero.skillLevels[8] || 0; // Несокрушимая мощь: +6 силы за уровень
+  const passiveAgiLvl = hero.skillLevels[9] || 0; // Молниеносность: +6 ловкости за уровень
+  const passiveMindLvl = hero.skillLevels[10] || 0; // Ясный разум: +6 интеллекта за уровень
+  const passiveBladeLvl = hero.skillLevels[12] || 0; // Танец клинка: +5% крита за уровень
+
+  const INT_TO_MP = 3; // 1 пункт интеллекта = 3 маны
+
+  let bonusHp = 0;
+  let bonusMp = (passivePotLvl * 2 + passiveMindLvl * 6) * INT_TO_MP;
+  let bonusStr = passivePowerLvl * 6 + passivePotLvl * 2;
+  let bonusAgi = passiveAgiLvl * 6 + passivePotLvl * 2;
+  let bonusAtk = 0;
+  let bonusDef = 0;
+  let lifesteal = 0;
 
   const equippedIds = [
     hero.equipment.weapon,
@@ -104,8 +160,14 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
     bonusMp += item.mp;
     bonusStr += item.str;
     bonusAgi += item.agi;
-    bonusAtk += item.atk;
-    bonusDef += item.def;
+    if (item.cat === 1) {
+      // Оружие: atk..def — диапазон урона, защиты оно не даёт.
+      const [lo, hi] = weaponDamageRange(item);
+      bonusAtk += (lo + hi) / 2;
+    } else {
+      bonusAtk += item.atk;
+      bonusDef += item.def;
+    }
     lifesteal += item.lifesteal;
   }
 
@@ -115,15 +177,16 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   const prevMaxHp = hero.maxHp || 180;
   const prevMaxMp = hero.maxMp || 90;
 
-  hero.maxHp = Math.max(140, 150 + (hero.level - 1) * 32 + totalStr * 4 + bonusHp);
-  hero.maxMp = Math.max(70, 75 + (hero.level - 1) * 14 + bonusMp);
+  hero.maxHp = Math.max(120, 100 + (hero.level - 1) * 24 + totalStr * 3 + bonusHp);
+  hero.maxMp = Math.max(60, 60 + (hero.level - 1) * 10 + bonusMp);
 
-  const rawAtk = 15 + hero.level * 3 + Math.floor(totalStr * 1.6) + Math.floor(totalAgi * 0.6) + bonusAtk;
-  const rawDef = 6 + hero.level * 1.5 + Math.floor(totalAgi * 0.7) + bonusDef;
+  const rawAtk = 10 + hero.level * 2 + Math.floor(totalStr * 1.2) + Math.floor(totalAgi * 0.4) + bonusAtk;
+  const rawDef =
+    (4 + hero.level * 1.2 + Math.floor(totalAgi * 0.5) + bonusDef) * (1 + passiveArmorLvl * 0.2);
 
   hero.atk = hero.titanPowerTimer > 0 ? Math.round(rawAtk * 1.42) : Math.round(rawAtk);
   hero.def = hero.titanPowerTimer > 0 ? Math.round(rawDef * 1.32) : Math.round(rawDef);
-  hero.critChance = Math.min(38, Math.round(8 + totalAgi * 0.45));
+  hero.critChance = Math.min(60, Math.round(6 + totalAgi * 0.3 + passiveBladeLvl * 5));
   hero.lifesteal = Math.min(35, lifesteal);
 
   if (hero.maxHp > prevMaxHp) {
@@ -546,6 +609,17 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     hurtTimer: 0,
     wanderTimer: 1 + Math.random() * 2,
     animPhase: Math.random() * 10,
+    faceRight: Math.random() < 0.5,
+    animState: 'IDLE',
+    walkPhase: Math.random() * 4,
+    attackWindup: 0,
+    attackAnim: 0,
+    deathTimer: 0,
+    wanderTarget: null,
+    path: [],
+    repathTimer: Math.random() * 0.5,
+    returning: false,
+    stuckTimer: 0,
   };
 }
 
@@ -728,6 +802,7 @@ export function loadMapIntoState(
 
   state.effects = [];
   state.floatingTexts = [];
+  state.zones = [];
 
   revealFogAroundHero(state, map);
   pushLog(state, 'SYSTEM', `Вход в локацию: ${map.name}`);
@@ -768,13 +843,14 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
     dir: 2,
     animState: 'IDLE',
     animTimer: 0,
+    walkPhase: 0,
     level: 1,
     xp: 0,
     xpNext: 120,
     hp: 190,
-    maxHp: 190,
+    maxHp: 0,
     mp: 95,
-    maxMp: 95,
+    maxMp: 0,
     baseStr: 12,
     baseAgi: 10,
     atk: 26,
@@ -826,6 +902,7 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
     portals: [],
     floatingTexts: [],
     effects: [],
+    zones: [],
     activeQuestIdx: 0,
     questAccepted: false,
     questKills: 0,
@@ -841,6 +918,7 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
       thought: 'Прибываю в Марьину рощу, ищу Старейшину Виту...',
       targetLabel: 'Старейшина Вита',
       lastKey: 'NONE',
+      moveVec: [0, 0],
       pathPreview: [],
     },
     mapClearTimeSec: 0,
@@ -997,6 +1075,19 @@ function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: Enem
   }
 }
 
+/**
+ * Сглаженное снижение урона защитой: чем выше защита относительно атаки, тем меньше урон,
+ * но он никогда не обнуляется (минимум 6% от «сырого» значения).
+ */
+export function mitigatedDamage(raw: number, def: number): number {
+  const r = Math.max(1, raw);
+  return Math.max(r * 0.06, (r * r) / (r + Math.max(0, def) * 0.7));
+}
+
+export function isEnemyAlive(e: EnemyEntity): boolean {
+  return e.hp > 0 && e.deathTimer <= 0;
+}
+
 function damageEnemy(
   state: SimulationState,
   db: GameDatabase,
@@ -1005,13 +1096,16 @@ function damageEnemy(
   isSkill = false
 ): void {
   const { hero } = state;
+  if (!isEnemyAlive(enemy)) return;
+
   const isCrit = Math.random() * 100 < hero.critChance;
   const variance = 0.88 + Math.random() * 0.24;
-  const mitigated = Math.max(4, rawDamage * variance - enemy.def * 0.42);
-  const dmg = Math.max(3, Math.round(mitigated * (isCrit ? 1.65 : 1)));
+  const mitigated = mitigatedDamage(rawDamage * variance, enemy.def);
+  const dmg = Math.max(1, Math.round(mitigated * (isCrit ? 1.65 : 1)));
 
   enemy.hp -= dmg;
   enemy.aggro = true;
+  enemy.returning = false;
   enemy.hurtTimer = 0.18;
 
   if (hero.lifesteal > 0) {
@@ -1033,8 +1127,136 @@ function damageEnemy(
   else soundFx.slash();
 
   if (enemy.hp <= 0) {
+    enemy.hp = 0;
+    enemy.deathTimer = ENEMY_DEATH_ANIM_SEC;
+    enemy.animState = 'DEAD';
+    enemy.attackWindup = 0;
+    enemy.attackAnim = 0;
     handleEnemyKilled(state, db, enemy);
   }
+}
+
+export const ENEMY_DEATH_ANIM_SEC = 0.75;
+
+/** Урон по герою от моба. Возвращает true, если герой погиб и карта была перезагружена. */
+function damageHero(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  enemy: EnemyEntity
+): boolean {
+  const { hero } = state;
+  const enemyRaw = enemy.atk * (0.9 + Math.random() * 0.2);
+  const dmg = Math.max(1, Math.round(mitigatedDamage(enemyRaw, hero.def)));
+  hero.hp = Math.max(0, hero.hp - dmg);
+  state.recentDamageTaken += dmg;
+  hero.hurtTimer = 0.22;
+  soundFx.hit();
+  state.floatingTexts.push({
+    id: nextUid('ft'),
+    x: hero.x,
+    y: hero.y - 0.6,
+    text: `-${dmg}`,
+    color: '#F87171',
+    ttl: 0.75,
+    maxTtl: 0.75,
+  });
+
+  // «Щит молний»: каждый атакующий враг получает удар молнией.
+  if (hero.lightningShieldOn && hero.hp > 0 && hero.mp >= 4 && isEnemyAlive(enemy)) {
+    hero.mp = Math.max(0, hero.mp - 4);
+    const shieldDmg = 18 + (hero.skillLevels[4] || 1) * 12 + Math.round(hero.atk * 0.35);
+    state.effects.push({
+      id: nextUid('fx'),
+      kind: 'LIGHTNING',
+      x: enemy.x,
+      y: enemy.y,
+      radius: 1.2,
+      ttl: 0.3,
+      maxTtl: 0.3,
+    });
+    damageEnemy(state, db, enemy, shieldDmg, true);
+    if (hero.mp < 8) hero.lightningShieldOn = false;
+  }
+
+  if (hero.hp <= 0) {
+    hero.deaths += 1;
+    pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');
+    hero.hp = hero.maxHp;
+    hero.mp = hero.maxMp;
+    hero.lightningShieldOn = false;
+    state.recentDamageTaken = 0;
+    loadMapIntoState(state, maps, db, 1, 14, 15);
+    return true;
+  }
+  return false;
+}
+
+export const MOVE_VECTORS: Partial<Record<VirtualKey, [number, number]>> = {
+  UP: [0, -1],
+  DOWN: [0, 1],
+  LEFT: [-1, 0],
+  RIGHT: [1, 0],
+};
+
+export function isMovementKey(key: VirtualKey): boolean {
+  return key === 'MOVE' || MOVE_VECTORS[key] !== undefined;
+}
+
+/**
+ * Направление взгляда с гистерезисом: при движении под углом спрайт не мерцает
+ * между «лицом» и «боком» на каждом кадре.
+ */
+export function stickyDirFromDelta(dx: number, dy: number, prev: Direction): Direction {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  const prevVertical = prev === 0 || prev === 2;
+  if (prevVertical) {
+    if (ax > ay * 1.3) return dx < 0 ? 1 : 3;
+    return dy < 0 ? 0 : 2;
+  }
+  if (ay > ax * 1.3) return dy < 0 ? 0 : 2;
+  return dx < 0 ? 1 : 3;
+}
+
+export const HERO_SPEED = 4.4;
+
+/**
+ * Двигает точку (x, y) на step в направлении (dx, dy) с проскальзыванием вдоль стен.
+ * Возвращает фактически пройденное смещение [mx, my].
+ */
+export function slideMove(
+  map: MapData,
+  pos: { x: number; y: number },
+  dx: number,
+  dy: number,
+  step: number
+): [number, number] {
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6 || step <= 0) return [0, 0];
+  const ux = dx / len;
+  const uy = dy / len;
+
+  const attempts: [number, number][] = [[ux * step, uy * step]];
+  if (Math.abs(ux) > 1e-6 && Math.abs(uy) > 1e-6) {
+    // Скольжение вдоль стены: полный шаг по оси с большей составляющей, затем по другой.
+    if (Math.abs(ux) >= Math.abs(uy)) {
+      attempts.push([Math.sign(ux) * step, 0], [0, Math.sign(uy) * step]);
+    } else {
+      attempts.push([0, Math.sign(uy) * step], [Math.sign(ux) * step, 0]);
+    }
+  }
+
+  for (const [mx, my] of attempts) {
+    const nx = pos.x + mx;
+    const ny = pos.y + my;
+    if (canStepTo(map, pos.x, pos.y, nx, ny)) {
+      pos.x = nx;
+      pos.y = ny;
+      return [mx, my];
+    }
+  }
+  return [0, 0];
 }
 
 export function performHeroMove(
@@ -1047,27 +1269,19 @@ export function performHeroMove(
   const { hero } = state;
   if (dx === 0 && dy === 0) return;
 
-  hero.dir = dirFromDelta(dx, dy);
+  const [mx, my] = slideMove(map, hero, dx, dy, HERO_SPEED * dt);
+  const moved = Math.hypot(mx, my);
 
-  const speed = 4.4;
-  const nx = hero.x + dx * speed * dt;
-  const ny = hero.y + dy * speed * dt;
-
-  if (isWalkable(map, nx, ny)) {
-    hero.x = nx;
-    hero.y = ny;
+  if (moved > 1e-6) {
+    // Взгляд — по реально пройденному смещению, чтобы при скольжении вдоль стены герой не «стоял боком».
+    hero.dir = stickyDirFromDelta(mx, my, hero.dir);
+    hero.walkPhase += moved;
     if (hero.animTimer <= 0) hero.animState = 'WALK';
     revealFogAroundHero(state, map);
-  } else if (dx !== 0 && isWalkable(map, nx, Math.round(hero.y))) {
-    hero.x = nx;
-    hero.y += (Math.round(hero.y) - hero.y) * Math.min(1, dt * 12);
-    if (hero.animTimer <= 0) hero.animState = 'WALK';
-    hero.dir = dx < 0 ? 1 : 3;
-  } else if (dy !== 0 && isWalkable(map, Math.round(hero.x), ny)) {
-    hero.y = ny;
-    hero.x += (Math.round(hero.x) - hero.x) * Math.min(1, dt * 12);
-    if (hero.animTimer <= 0) hero.animState = 'WALK';
-    hero.dir = dy < 0 ? 0 : 2;
+  } else {
+    // Упёрся в стену — не изображаем ходьбу на месте.
+    hero.dir = stickyDirFromDelta(dx, dy, hero.dir);
+    if (hero.animTimer <= 0) hero.animState = 'IDLE';
   }
 }
 
@@ -1179,19 +1393,13 @@ export function applyVirtualKey(
   if (!map) return;
   const { hero } = state;
 
+  const moveVec = key === 'MOVE' ? state.botIntent.moveVec : MOVE_VECTORS[key];
+  if (moveVec) {
+    performHeroMove(state, map, moveVec[0], moveVec[1], dt);
+    return;
+  }
+
   switch (key) {
-    case 'UP':
-      performHeroMove(state, map, 0, -1, dt);
-      break;
-    case 'DOWN':
-      performHeroMove(state, map, 0, 1, dt);
-      break;
-    case 'LEFT':
-      performHeroMove(state, map, -1, 0, dt);
-      break;
-    case 'RIGHT':
-      performHeroMove(state, map, 1, 0, dt);
-      break;
     case 'POTION_HP':
       usePotion(state, db, 'HP');
       break;
@@ -1203,6 +1411,18 @@ export function applyVirtualKey(
       hero.attackCooldown = 0.42;
       hero.animState = 'ATTACK';
       hero.animTimer = 0.34;
+
+      let target: EnemyEntity | null = null;
+      let bestD = 1.75;
+      for (const enemy of state.enemies) {
+        if (!isEnemyAlive(enemy)) continue;
+        const d = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
+        if (d <= bestD) {
+          bestD = d;
+          target = enemy;
+        }
+      }
+      if (target) hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
 
       const dirVec: Record<Direction, [number, number]> = {
         0: [0, -1],
@@ -1221,17 +1441,11 @@ export function applyVirtualKey(
         maxTtl: 0.22,
       });
 
-      let hitAny = false;
-      for (const enemy of [...state.enemies]) {
-        if (enemy.hp <= 0) continue;
-        if (Math.hypot(enemy.x - hero.x, enemy.y - hero.y) <= 1.75) {
-          hero.dir = dirFromDelta(enemy.x - hero.x, enemy.y - hero.y);
-          damageEnemy(state, db, enemy, hero.atk, false);
-          hitAny = true;
-          break;
-        }
+      if (target) {
+        damageEnemy(state, db, target, hero.atk, false);
+      } else {
+        soundFx.slash();
       }
-      if (!hitAny) soundFx.slash();
       break;
     }
     case 'SKILL_1': {
@@ -1252,9 +1466,9 @@ export function applyVirtualKey(
         ttl: 0.6,
         maxTtl: 0.6,
       });
-      const baseDmg = def.dmg + hero.atk * 1.2 + lvl * 28;
+      const baseDmg = def.dmg * 0.5 + hero.atk * 0.9 + lvl * 14;
       for (const e of [...state.enemies]) {
-        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.9) {
+        if (isEnemyAlive(e) && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.9) {
           damageEnemy(state, db, e, baseDmg, true);
         }
       }
@@ -1300,9 +1514,9 @@ export function applyVirtualKey(
         ttl: 0.55,
         maxTtl: 0.55,
       });
-      const baseDmg = def.dmg + hero.atk * 0.95 + lvl * 22;
+      const baseDmg = def.dmg * 0.5 + hero.atk * 0.7 + lvl * 12;
       for (const e of [...state.enemies]) {
-        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.6) {
+        if (isEnemyAlive(e) && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.6) {
           e.stunTimer = Math.max(e.stunTimer, 2.5 + lvl * 0.3);
           damageEnemy(state, db, e, baseDmg, true);
         }
@@ -1314,39 +1528,54 @@ export function applyVirtualKey(
       const lvl = hero.skillLevels[3] || 0;
       const def = db.skills[3];
       if (lvl <= 0 || !def || hero.skillCooldowns[3] > 0 || hero.mp < def.mpCost) break;
-      hero.mp -= def.mpCost;
-      hero.skillCooldowns[3] = def.cooldown;
-      hero.animState = 'CAST';
-      hero.animTimer = 0.42;
-      soundFx.spell();
 
       let target: EnemyEntity | null = null;
-      let bestD = 5.2;
+      let bestD = 6.0;
       for (const e of state.enemies) {
-        if (e.hp <= 0) continue;
+        if (!isEnemyAlive(e)) continue;
         const d = Math.hypot(e.x - hero.x, e.y - hero.y);
         if (d < bestD) {
           bestD = d;
           target = e;
         }
       }
-      if (target) {
-        hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
+      // Без цели стрела впустую не тратится.
+      if (!target) break;
+
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[3] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+
+      hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
+      const lineLen = 7.0;
+      const ux = (target.x - hero.x) / Math.max(0.001, bestD);
+      const uy = (target.y - hero.y) / Math.max(0.001, bestD);
+      // Визуально — серия вспышек вдоль линии выстрела.
+      for (let k = 1; k <= 4; k++) {
+        state.effects.push({
+          id: nextUid('fx'),
+          kind: 'ICE_LANCE',
+          x: hero.x + ux * (lineLen * k) / 4,
+          y: hero.y + uy * (lineLen * k) / 4,
+          radius: 0.9,
+          ttl: 0.4 + k * 0.04,
+          maxTtl: 0.4 + k * 0.04,
+        });
       }
-      const tx = target ? target.x : hero.x;
-      const ty = target ? target.y : hero.y;
-      state.effects.push({
-        id: nextUid('fx'),
-        kind: 'ICE_LANCE',
-        x: tx,
-        y: ty,
-        radius: 1.5,
-        ttl: 0.5,
-        maxTtl: 0.5,
-      });
-      if (target) {
-        target.slowTimer = Math.max(target.slowTimer, 3.5);
-        damageEnemy(state, db, target, def.dmg + hero.atk * 1.15 + lvl * 26, true);
+      // «Пробивает врагов по прямой линии»: урон получают все на линии выстрела.
+      const lanceDmg = def.dmg * 0.5 + hero.atk * 1.0 + lvl * 14;
+      for (const e of [...state.enemies]) {
+        if (!isEnemyAlive(e)) continue;
+        const rx = e.x - hero.x;
+        const ry = e.y - hero.y;
+        const along = rx * ux + ry * uy;
+        const across = Math.abs(rx * uy - ry * ux);
+        if (along > 0 && along <= lineLen && across <= 0.95) {
+          e.slowTimer = Math.max(e.slowTimer, 3.5);
+          damageEnemy(state, db, e, lanceDmg, true);
+        }
       }
       pushLog(state, 'COMBAT', `Выпущена «${def.name}»`);
       break;
@@ -1369,22 +1598,18 @@ export function applyVirtualKey(
       hero.animState = 'CAST';
       hero.animTimer = 0.42;
       soundFx.spell();
-      state.effects.push({
-        id: nextUid('fx'),
+      // «Серия ледяных взрывов на 5 секунд»: зона урона, которая тикает раз в секунду.
+      state.zones.push({
+        id: nextUid('zone'),
         kind: 'BLIZZARD',
         x: hero.x,
         y: hero.y,
         radius: 3.4,
-        ttl: 0.85,
-        maxTtl: 0.85,
+        ttl: 5.0,
+        tickTimer: 0,
+        tickInterval: 1.0,
+        dmg: def.dmg * 0.35 + hero.atk * 0.5 + lvl * 10,
       });
-      const baseDmg = def.dmg + hero.atk * 1.45 + lvl * 35;
-      for (const e of [...state.enemies]) {
-        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.5) {
-          e.slowTimer = Math.max(e.slowTimer, 4.0);
-          damageEnemy(state, db, e, baseDmg, true);
-        }
-      }
       pushLog(state, 'COMBAT', `Вызвано «${def.name}»`);
       break;
     }
@@ -1445,6 +1670,270 @@ export function applyVirtualKey(
   }
 }
 
+// ───────────────────────────── ИИ мобов ─────────────────────────────
+
+const ENEMY_CHASE_SPEED = 2.35;
+const ENEMY_BOSS_CHASE_SPEED = 2.55;
+const ENEMY_WANDER_SPEED = 0.95;
+const ENEMY_RETURN_SPEED = 3.2;
+const ENEMY_WANDER_RADIUS = 3.5;
+const ENEMY_SEPARATION = 0.8;
+
+function enemyAttackRange(e: EnemyEntity): number {
+  return e.isBoss ? 1.5 : 1.25;
+}
+
+/**
+ * Двигает моба к точке: напрямую при прямой видимости, иначе по пути A* (пересчёт раз в ~0.6 с).
+ * Возвращает пройденное расстояние.
+ */
+function steerEnemyToward(
+  map: MapData,
+  e: EnemyEntity,
+  tx: number,
+  ty: number,
+  speed: number,
+  dt: number,
+  allowPath: boolean
+): number {
+  let gx = tx;
+  let gy = ty;
+
+  if (allowPath && !hasLineOfSight(map, e.x, e.y, tx, ty)) {
+    if (e.path.length === 0 || e.repathTimer <= 0) {
+      const res = findPathAStarFull(map, e.x, e.y, tx, ty, 450);
+      e.path = res.path;
+      e.repathTimer = 0.6 + Math.random() * 0.3;
+    }
+    while (e.path.length > 0 && Math.hypot(e.path[0][0] - e.x, e.path[0][1] - e.y) < 0.22) {
+      e.path.shift();
+    }
+    if (e.path.length > 0) {
+      gx = e.path[0][0];
+      gy = e.path[0][1];
+    }
+  } else {
+    e.path = [];
+  }
+
+  const dx = gx - e.x;
+  const dy = gy - e.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.02) return 0;
+
+  const step = Math.min(dist, speed * dt);
+  const [mx, my] = slideMove(map, e, dx, dy, step);
+  const moved = Math.hypot(mx, my);
+  if (moved > 1e-6) {
+    if (Math.abs(mx) > 0.15 * moved) e.faceRight = mx > 0;
+    e.dir = dirFromDelta(mx, my);
+    e.walkPhase += moved * 3.0;
+  }
+  return moved;
+}
+
+/** Мягкое расталкивание: мобы не склеиваются друг с другом и не наезжают на героя. */
+function separateEnemy(state: SimulationState, map: MapData, e: EnemyEntity, dt: number): void {
+  let px = 0;
+  let py = 0;
+  const consider = (ox: number, oy: number, minDist: number) => {
+    const dx = e.x - ox;
+    const dy = e.y - oy;
+    const d = Math.hypot(dx, dy);
+    if (d >= minDist) return;
+    if (d < 0.001) {
+      const a = Math.random() * Math.PI * 2;
+      px += Math.cos(a);
+      py += Math.sin(a);
+      return;
+    }
+    const k = (minDist - d) / minDist;
+    px += (dx / d) * k;
+    py += (dy / d) * k;
+  };
+
+  for (const o of state.enemies) {
+    if (o === e || !isEnemyAlive(o)) continue;
+    consider(o.x, o.y, ENEMY_SEPARATION);
+  }
+  consider(state.hero.x, state.hero.y, 0.85);
+
+  const len = Math.hypot(px, py);
+  if (len < 1e-4) return;
+  const push = Math.min(2.2 * dt, 0.12);
+  slideMove(map, e, px, py, push);
+}
+
+/**
+ * Обновляет мобов. Возвращает true, если герой погиб (карта перезагружена и дальнейшие обновления бессмысленны).
+ */
+function updateEnemies(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  map: MapData,
+  dt: number
+): boolean {
+  const { hero } = state;
+
+  for (let i = state.enemies.length - 1; i >= 0; i--) {
+    const e = state.enemies[i];
+
+    // Труп: проигрывает анимацию смерти и исчезает.
+    if (e.hp <= 0 || e.deathTimer > 0) {
+      e.deathTimer -= dt;
+      e.animState = 'DEAD';
+      if (e.deathTimer <= 0) state.enemies.splice(i, 1);
+      continue;
+    }
+
+    e.animPhase += dt * 3;
+    e.hurtTimer = Math.max(0, e.hurtTimer - dt);
+    e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+    e.repathTimer = Math.max(0, e.repathTimer - dt);
+    e.attackAnim = Math.max(0, e.attackAnim - dt);
+
+    if (e.stunTimer > 0) {
+      e.stunTimer = Math.max(0, e.stunTimer - dt);
+      e.attackWindup = 0;
+      e.attackAnim = 0;
+      e.animState = 'HURT';
+      continue;
+    }
+
+    const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
+    if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
+
+    const dist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    const spawnDist = Math.hypot(e.spawnX - e.x, e.spawnY - e.y);
+    const aggroRange = e.isBoss ? 7.0 : 5.2;
+    const range = enemyAttackRange(e);
+
+    // Агро / потеря цели.
+    if (!e.aggro && !e.returning && dist < aggroRange) {
+      e.aggro = true;
+      e.path = [];
+    } else if (e.aggro && (dist > 12 || spawnDist > 16)) {
+      e.aggro = false;
+      e.returning = true;
+      e.attackWindup = 0;
+      e.path = [];
+    }
+
+    let moved = 0;
+
+    if (e.attackWindup > 0) {
+      // Замах: моб стоит на месте, урон наносится в конце, если герой всё ещё рядом.
+      e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
+      if (Math.abs(hero.x - e.x) > 0.15) e.faceRight = hero.x > e.x;
+      e.attackWindup -= dt;
+      if (e.attackWindup <= 0) {
+        e.attackWindup = 0;
+        if (Math.hypot(hero.x - e.x, hero.y - e.y) <= range + 0.45) {
+          if (damageHero(state, maps, db, e)) return true;
+        }
+      }
+    } else if (e.hurtTimer > 0.1) {
+      // Короткая реакция на удар — моб на мгновение сбивается с шага.
+    } else if (e.aggro) {
+      e.wanderTarget = null;
+      if (Math.abs(hero.x - e.x) > 0.15) e.faceRight = hero.x > e.x;
+      if (dist <= range) {
+        e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
+        if (e.attackCooldown <= 0) {
+          e.attackCooldown = e.isBoss ? 1.5 : 1.7;
+          e.attackWindup = e.isBoss ? 0.4 : 0.34;
+          e.attackAnim = 0.55;
+        }
+      } else {
+        const speed = (e.isBoss ? ENEMY_BOSS_CHASE_SPEED : ENEMY_CHASE_SPEED) * slowMult;
+        moved = steerEnemyToward(map, e, hero.x, hero.y, speed, dt, true);
+      }
+    } else if (e.returning) {
+      e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.2 * dt);
+      if (spawnDist < 0.3) {
+        e.returning = false;
+        e.wanderTimer = 1 + Math.random() * 2;
+        e.path = [];
+      } else {
+        moved = steerEnemyToward(map, e, e.spawnX, e.spawnY, ENEMY_RETURN_SPEED * slowMult, dt, true);
+      }
+    } else {
+      // Спокойное блуждание у точки спавна.
+      if (e.wanderTarget) {
+        const [wx, wy] = e.wanderTarget;
+        if (Math.hypot(wx - e.x, wy - e.y) < 0.2 || e.stuckTimer > 0.8) {
+          e.wanderTarget = null;
+          e.stuckTimer = 0;
+          e.wanderTimer = 1.5 + Math.random() * 3.0;
+        } else {
+          moved = steerEnemyToward(map, e, wx, wy, ENEMY_WANDER_SPEED * slowMult, dt, false);
+          e.stuckTimer = moved < 1e-4 ? e.stuckTimer + dt : 0;
+        }
+      } else {
+        e.wanderTimer -= dt;
+        if (e.wanderTimer <= 0) {
+          let picked: [number, number] | null = null;
+          for (let attempt = 0; attempt < 6 && !picked; attempt++) {
+            const ang = Math.random() * Math.PI * 2;
+            const r = 1 + Math.random() * (ENEMY_WANDER_RADIUS - 1);
+            const cx = Math.round(e.spawnX + Math.cos(ang) * r);
+            const cy = Math.round(e.spawnY + Math.sin(ang) * r);
+            if (isWalkable(map, cx, cy) && hasLineOfSight(map, e.x, e.y, cx, cy)) {
+              picked = [cx, cy];
+            }
+          }
+          if (picked) {
+            e.wanderTarget = picked;
+            e.stuckTimer = 0;
+          } else {
+            e.wanderTimer = 0.8;
+          }
+        }
+      }
+    }
+
+    separateEnemy(state, map, e, dt);
+
+    e.animState =
+      e.attackAnim > 0 || e.attackWindup > 0
+        ? 'ATTACK'
+        : e.hurtTimer > 0.1
+        ? 'HURT'
+        : moved > 1e-4
+        ? 'WALK'
+        : 'IDLE';
+  }
+  return false;
+}
+
+function updateZones(state: SimulationState, db: GameDatabase, dt: number): void {
+  for (let i = state.zones.length - 1; i >= 0; i--) {
+    const z = state.zones[i];
+    z.ttl -= dt;
+    z.tickTimer -= dt;
+    if (z.tickTimer <= 0 && z.ttl > -z.tickInterval * 0.5) {
+      z.tickTimer += z.tickInterval;
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'BLIZZARD',
+        x: z.x,
+        y: z.y,
+        radius: z.radius,
+        ttl: 0.6,
+        maxTtl: 0.6,
+      });
+      for (const e of [...state.enemies]) {
+        if (isEnemyAlive(e) && Math.hypot(e.x - z.x, e.y - z.y) <= z.radius) {
+          e.slowTimer = Math.max(e.slowTimer, 1.5);
+          damageEnemy(state, db, e, z.dmg, true);
+        }
+      }
+    }
+    if (z.ttl <= 0) state.zones.splice(i, 1);
+  }
+}
+
 export function stepSimulation(
   state: SimulationState,
   maps: MapData[],
@@ -1478,34 +1967,15 @@ export function stepSimulation(
   }
   if (hero.animTimer > 0) {
     hero.animTimer = Math.max(0, hero.animTimer - dt);
-  } else if (chosenKey !== 'UP' && chosenKey !== 'DOWN' && chosenKey !== 'LEFT' && chosenKey !== 'RIGHT') {
-    hero.animState = 'IDLE';
   }
 
-  hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
-  hero.mp = Math.min(hero.maxMp, hero.mp + (1.8 + hero.level * 0.25) * dt);
+  hero.hp = Math.min(hero.maxHp, hero.hp + (1.2 + hero.level * 0.2) * dt);
+  hero.mp = Math.min(hero.maxMp, hero.mp + heroManaRegen(hero) * dt);
 
-  if (hero.lightningShieldOn && hero.mp >= 4) {
-    const hasAdjacent = state.enemies.some((e) => e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1);
-    if (hasAdjacent && Math.floor((state.elapsedSec - dt) / 1.6) !== Math.floor(state.elapsedSec / 1.6)) {
-      hero.mp = Math.max(0, hero.mp - 4);
-      const shieldDmg = 18 + (hero.skillLevels[4] || 1) * 12 + Math.round(hero.atk * 0.35);
-      state.effects.push({
-        id: nextUid('fx'),
-        kind: 'LIGHTNING',
-        x: hero.x,
-        y: hero.y,
-        radius: 2.1,
-        ttl: 0.35,
-        maxTtl: 0.35,
-      });
-      for (const e of [...state.enemies]) {
-        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1) {
-          damageEnemy(state, db, e, shieldDmg, true);
-        }
-      }
-      if (hero.mp < 8) hero.lightningShieldOn = false;
-    }
+  // Ходьба — только пока действительно идём: если в этот тик движения нет, возвращаемся в IDLE.
+  const wantsMove = isMovementKey(chosenKey);
+  if (!wantsMove && hero.animTimer <= 0) {
+    hero.animState = 'IDLE';
   }
 
   if (chosenKey !== 'NONE') {
@@ -1524,85 +1994,8 @@ export function stepSimulation(
     }
   }
 
-  for (let i = state.enemies.length - 1; i >= 0; i--) {
-    const e = state.enemies[i];
-    if (e.hp <= 0) {
-      state.enemies.splice(i, 1);
-      continue;
-    }
-
-    e.animPhase += dt * 4;
-    e.hurtTimer = Math.max(0, e.hurtTimer - dt);
-    e.attackCooldown = Math.max(0, e.attackCooldown - dt);
-
-    if (e.stunTimer > 0) {
-      e.stunTimer = Math.max(0, e.stunTimer - dt);
-      continue;
-    }
-
-    const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
-    if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
-
-    const dist = Math.hypot(hero.x - e.x, hero.y - e.y);
-    if (dist < 6.2) e.aggro = true;
-    else if (dist > 11) e.aggro = false;
-
-    if (e.aggro) {
-      if (dist <= 1.3) {
-        e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
-        if (e.attackCooldown <= 0) {
-          e.attackCooldown = e.isBoss ? 1.05 : 1.35;
-          const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
-          const dmg = Math.max(2, Math.round(enemyRaw - hero.def * 0.55));
-          hero.hp = Math.max(0, hero.hp - dmg);
-          state.recentDamageTaken += dmg;
-          hero.hurtTimer = 0.22;
-          soundFx.hit();
-          state.floatingTexts.push({
-            id: nextUid('ft'),
-            x: hero.x,
-            y: hero.y - 0.6,
-            text: `-${dmg}`,
-            color: '#F87171',
-            ttl: 0.75,
-            maxTtl: 0.75,
-          });
-          if (hero.hp <= 0) {
-            hero.deaths += 1;
-            pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');
-            hero.hp = hero.maxHp;
-            hero.mp = hero.maxMp;
-            hero.lightningShieldOn = false;
-            state.recentDamageTaken = 0;
-            loadMapIntoState(state, maps, db, 1, 14, 15);
-            return;
-          }
-        }
-      } else {
-        const stepSpeed = (e.isBoss ? 2.55 : 2.35) * slowMult;
-        const vx = (hero.x - e.x) / dist;
-        const vy = (hero.y - e.y) / dist;
-        e.dir = dirFromDelta(vx, vy);
-
-        const nx = e.x + vx * stepSpeed * dt;
-        const ny = e.y + vy * stepSpeed * dt;
-        if (isWalkable(map, nx, ny)) {
-          e.x = nx;
-          e.y = ny;
-        } else if (isWalkable(map, nx, e.y)) {
-          e.x = nx;
-        } else if (isWalkable(map, e.x, ny)) {
-          e.y = ny;
-        }
-      }
-    } else {
-      e.wanderTimer -= dt;
-      if (e.wanderTimer <= 0) {
-        e.wanderTimer = 1.8 + Math.random() * 2.5;
-        e.dir = Math.floor(Math.random() * 4) as Direction;
-      }
-    }
-  }
+  updateZones(state, db, dt);
+  if (updateEnemies(state, maps, db, map, dt)) return;
 
   for (let i = state.floatingTexts.length - 1; i >= 0; i--) {
     const ft = state.floatingTexts[i];

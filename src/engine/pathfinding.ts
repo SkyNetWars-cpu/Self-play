@@ -7,6 +7,71 @@ export function isWalkable(map: MapData, x: number, y: number): boolean {
   return map.walk[ty]?.[tx] === 1;
 }
 
+/**
+ * Можно ли сместиться из (x, y) в (nx, ny). Для диагональных шагов обе соседние клетки
+ * тоже должны быть проходимы — иначе сущность «протискивается» сквозь угол стен.
+ */
+export function canStepTo(map: MapData, x: number, y: number, nx: number, ny: number): boolean {
+  if (!isWalkable(map, nx, ny)) return false;
+  const tx = Math.round(x);
+  const ty = Math.round(y);
+  const ntx = Math.round(nx);
+  const nty = Math.round(ny);
+  if (tx !== ntx && ty !== nty) {
+    return isWalkable(map, ntx, ty) && isWalkable(map, tx, nty);
+  }
+  return true;
+}
+
+/** Прямая видимость по проходимым клеткам (шаг 0.25 тайла, без срезания углов). */
+export function hasLineOfSight(map: MapData, x0: number, y0: number, x1: number, y1: number): boolean {
+  const dist = Math.hypot(x1 - x0, y1 - y0);
+  if (dist < 0.001) return true;
+  const steps = Math.max(1, Math.ceil(dist / 0.25));
+  let px = x0;
+  let py = y0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const cx = x0 + (x1 - x0) * t;
+    const cy = y0 + (y1 - y0) * t;
+    if (!canStepTo(map, px, py, cx, cy)) return false;
+    px = cx;
+    py = cy;
+  }
+  return true;
+}
+
+/**
+ * Убирает «лесенку» из пути по клеткам: оставляет только те точки, между которыми
+ * нет прямой видимости, чтобы персонаж шёл по прямой, а не зигзагом.
+ */
+export function smoothPath(
+  map: MapData,
+  startX: number,
+  startY: number,
+  path: [number, number][]
+): [number, number][] {
+  if (path.length <= 1) return path;
+  const result: [number, number][] = [];
+  let cx = startX;
+  let cy = startY;
+  let i = 0;
+  while (i < path.length) {
+    let far = i;
+    for (let j = path.length - 1; j > i; j--) {
+      if (hasLineOfSight(map, cx, cy, path[j][0], path[j][1])) {
+        far = j;
+        break;
+      }
+    }
+    result.push(path[far]);
+    cx = path[far][0];
+    cy = path[far][1];
+    i = far + 1;
+  }
+  return result;
+}
+
 export function findNearestWalkable(map: MapData, startX: number, startY: number): [number, number] {
   const sx = Math.max(0, Math.min(map.w - 1, Math.round(startX)));
   const sy = Math.max(0, Math.min(map.h - 1, Math.round(startY)));
