@@ -66,7 +66,8 @@ export function itemPowerScore(item: ItemDef): number {
     item.hp * 0.14 +
     item.mp * 0.08 +
     item.lifesteal * 4.5 +
-    (item.critBonus || 0) * 2.0
+    (item.critBonus || 0) * 2.0 +
+    (item.moveSpeedBonus || 0) * 1.5
   );
 }
 
@@ -94,6 +95,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   let bonusDef = 0;
   let lifesteal = 0;
   let bonusCritChance = 0;
+  let bonusMoveSpeed = 0;
 
   const equippedIds = [
     hero.equipment.weapon,
@@ -117,6 +119,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
     bonusDef += item.def;
     lifesteal += item.lifesteal;
     bonusCritChance += item.critBonus || 0;
+    bonusMoveSpeed += item.moveSpeedBonus || 0;
   }
 
   const totalStr = hero.baseStr + bonusStr;
@@ -137,6 +140,7 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   hero.def = Math.round(armoredDef);
   hero.critChance = Math.min(100, Math.round(8 + totalAgi * 0.45 + passiveBladeLvl * (db.skills[12]?.dmg ?? 5) + bonusCritChance));
   hero.lifesteal = Math.min(35, lifesteal);
+  hero.moveSpeedBonus = Math.min(50, bonusMoveSpeed);
 
   if (hero.maxHp > prevMaxHp) {
     hero.hp = Math.min(hero.maxHp, hero.hp + (hero.maxHp - prevMaxHp));
@@ -1083,7 +1087,8 @@ function damageEnemy(
   enemy.aggro = true;
   enemy.hurtTimer = 0.18;
 
-  if (hero.lifesteal > 0) {
+  // Rune lifesteal applies to ordinary attacks, not spell damage.
+  if (!isSkill && hero.lifesteal > 0) {
     const leech = Math.max(1, Math.round((dmg * hero.lifesteal) / 100));
     hero.hp = Math.min(hero.maxHp, hero.hp + leech);
   }
@@ -1118,7 +1123,7 @@ export function performHeroMove(
 
   hero.dir = dirFromDelta(dx, dy);
 
-  const speed = 4.4;
+  const speed = 4.4 * (1 + (hero.moveSpeedBonus || 0) / 100);
   const nx = hero.x + dx * speed * dt;
   const ny = hero.y + dy * speed * dt;
 
