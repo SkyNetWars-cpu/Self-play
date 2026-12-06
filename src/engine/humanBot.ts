@@ -559,23 +559,40 @@ export function computeHumanBotAction(
 
   if (incomingThreats.length > 0) {
     const dodgeTile = findWalkableRetreatTile(map, hero.x, hero.y, incomingThreats);
-    if (dodgeTile) {
-      const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
-      const goalTag = `dodge:${threatTag}`;
-      const dodgeStep = followGoal(goalTag, dodgeTile[0], dodgeTile[1], 180);
-      if (dodgeStep) {
-        mem.escapeTimer = Math.max(mem.escapeTimer, 0.24);
-        mem.escapeKey = dodgeStep.key;
-        const names = incomingThreats.slice(0, 2).map((enemy) => enemy.name).join(' и ');
-        return commitAction(
-          'KITE_RETREAT',
-          `Уклоняюсь от угрозы: ${names}`,
-          names,
-          dodgeStep.key,
-          dodgeStep.path,
-          goalTag
-        );
-      }
+    const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
+    const goalTag = `dodge:${threatTag}`;
+    const dodgeStep = dodgeTile
+      ? followGoal(goalTag, dodgeTile[0], dodgeTile[1], 180)
+      : null;
+    if (dodgeStep) {
+      mem.escapeTimer = Math.max(mem.escapeTimer, 0.24);
+      mem.escapeKey = dodgeStep.key;
+      const names = incomingThreats.slice(0, 2).map((enemy) => enemy.name).join(' и ');
+      return commitAction(
+        'KITE_RETREAT',
+        `Уклоняюсь от угрозы: ${names}`,
+        names,
+        dodgeStep.key,
+        dodgeStep.path,
+        goalTag
+      );
+    }
+
+    // If pathfinding cannot find a retreat tile (for example, in a narrow room),
+    // make a short collision-checked escape attempt instead of standing still.
+    const emergencyKey = pickClearEscapeKey(map, hero.x, hero.y);
+    if (emergencyKey !== 'NONE') {
+      mem.escapeTimer = Math.max(mem.escapeTimer, 0.18);
+      mem.escapeKey = emergencyKey;
+      const name = incomingThreats[0].name;
+      return commitAction(
+        'KITE_RETREAT',
+        `Экстренно уклоняюсь от «${name}»`,
+        name,
+        emergencyKey,
+        [],
+        goalTag
+      );
     }
   }
 
