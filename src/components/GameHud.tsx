@@ -19,7 +19,6 @@ interface GameHudProps {
   onSetSpeed: (speed: 1 | 2 | 8 | 20 | 100) => void;
   onToggleMute: () => void;
   onRestart: () => void;
-  onTeleportToFirstLocation: () => void;
   muted: boolean;
 }
 
@@ -49,7 +48,6 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSetSpeed,
   onToggleMute,
   onRestart,
-  onTeleportToFirstLocation,
   muted,
 }) => {
   const [iconErr, setIconErr] = useState(false);
@@ -82,16 +80,16 @@ export const GameHud: React.FC<GameHudProps> = ({
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-2.5">
       {/* COMPACT TOP OVERLAYS: Micro Hero Status (Left) + Micro Quest Tracker left of Minimap (Right) */}
       <div className="flex items-start justify-between gap-2">
-        <div className="pointer-events-auto w-56 bg-[#0C1119]/84 backdrop-blur-sm border border-[#B48E4A]/40 rounded px-2 py-1.5 shadow-lg space-y-1">
+        <div className="pointer-events-auto w-40 bg-[#0C1119]/84 backdrop-blur-sm border border-[#B48E4A]/40 rounded px-1.5 py-1 shadow-lg space-y-0.5">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded border border-[#B48E4A]/55 bg-[#141C28] flex items-center justify-center shrink-0 overflow-hidden">
+            <div className="w-6 h-6 rounded border border-[#B48E4A]/55 bg-[#141C28] flex items-center justify-center shrink-0 overflow-hidden">
               {!iconErr ? (
                 <img
                   src="/game/imgs/icon.png"
                   alt="Бурхан"
                   referrerPolicy="no-referrer"
                   onError={() => setIconErr(true)}
-                  className="w-7 h-7 object-contain"
+                  className="w-5 h-5 object-contain"
                 />
               ) : (
                 <span className="font-display text-xs font-bold text-amber-400">Б</span>
@@ -108,7 +106,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </span>
               </div>
 
-              <div className="relative h-2 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
+              <div className="relative h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-rose-700 to-rose-500 transition-all duration-150"
                   style={{ width: `${hpPct}%` }}
@@ -141,19 +139,9 @@ export const GameHud: React.FC<GameHudProps> = ({
             <span className="text-amber-300">{TACTIC_LABELS[state.botIntent.tactic]}</span>
           </div>
 
-          <div className="text-[10px] text-slate-300/90 truncate" title={state.botIntent.thought}>
+          <div className="text-[9px] text-slate-300/90 truncate" title={state.botIntent.thought}>
             {currentMap?.name}: {state.botIntent.thought}
           </div>
-          {state.currentMapId !== 1 && (
-            <button
-              type="button"
-              onClick={onTeleportToFirstLocation}
-              className="mt-1 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 bg-[#141C28] border border-[#B48E4A]/35 rounded hover:bg-[#1A2635] hover:text-amber-100 transition-colors"
-              title="Переместить героя на первую локацию"
-            >
-              На 1-ю локацию
-            </button>
-          )}
         </div>
 
         {/* Micro Quest Card placed neatly left of the 96px canvas minimap */}
