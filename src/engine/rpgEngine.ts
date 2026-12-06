@@ -1771,6 +1771,15 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
       const d=Math.hypot(x-ally.x,y-ally.y);
       if(d>4.8 && d<bestD){bestD=d;best=[x,y];}
     }
+    // Continue scouting even when the shared fog is already fully revealed.
+    if(!best) {
+      let farthest=4.8;
+      for(let y=1;y<map.h-1;y++) for(let x=1;x<map.w-1;x++) {
+        if(reachable[y*map.w+x]!==1) continue;
+        const d=Math.hypot(x-ally.x,y-ally.y);
+        if(d>farthest){farthest=d;best=[x,y];}
+      }
+    }
     if(best) goal={x:best[0],y:best[1],stop:0.7};
   }
 
@@ -1783,7 +1792,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
       : objective?.kind === 'LOOT' ? 'LOOT'
       : 'FOLLOW';
     const route = buildRouteNetwork(map, ally.x, ally.y, [{
-      id: 'companion-current-goal', kind, x: moveTarget.x, y: moveTarget.y,
+      id: 'companion-current-goal', kind, x: goal.x, y: goal.y,
       urgency: target && target.attackCooldown <= 0.7 ? 16 : 0,
     }])[0];
     companion.path = route?.path || [];
