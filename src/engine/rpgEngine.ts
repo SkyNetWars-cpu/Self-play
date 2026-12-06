@@ -1498,7 +1498,7 @@ export function applyVirtualKey(
       hero.animTimer = 0.42;
       soundFx.spell();
       state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: hero.x, y: hero.y, radius: 2.0, ttl: 0.8, maxTtl: 0.8 });
-      pushLog(state, 'COMBAT', \`Запущен «\${def.name}» — восстановление здоровья\`);
+      pushLog(state, 'COMBAT', `Запущен «${def.name}» — восстановление здоровья`);
       break;
     }
     case 'SKILL_F': {
@@ -1517,7 +1517,7 @@ export function applyVirtualKey(
       soundFx.spell();
       state.effects.push({ id: nextUid('fx'), kind: 'ARCANE', x: target.x, y: target.y, radius: 1.8, ttl: 0.65, maxTtl: 0.65 });
       damageEnemy(state, db, target, def.dmg + hero.atk * 1.25 + lvl * 24, true);
-      pushLog(state, 'COMBAT', \`«\${def.name}» поражает \${target.name}\`);
+      pushLog(state, 'COMBAT', `«${def.name}» поражает ${target.name}`);
       break;
     }
     case 'SKILL_G': {
@@ -1534,11 +1534,15 @@ export function applyVirtualKey(
       const landing = candidates
         .filter(([x,y]) => x >= 0 && y >= 0 && x < map.w && y < map.h && map.walk[y]?.[x] === 1 && reachable[y * map.w + x] === 1)
         .sort((a,b) => Math.hypot(a[0]-hero.x,a[1]-hero.y)-Math.hypot(b[0]-hero.x,b[1]-hero.y))[0];
-      if (!landing) break;
+      if (!landing) {
+        hero.skillCooldowns[15] = 1.5;
+        break;
+      }
       hero.mp -= def.mpCost;
       hero.skillCooldowns[15] = def.cooldown;
       hero.x = landing[0];
       hero.y = landing[1];
+      revealFogAroundHero(state, map);
       hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
       hero.animState = 'CAST';
       hero.animTimer = 0.42;
@@ -1549,7 +1553,7 @@ export function applyVirtualKey(
           damageEnemy(state, db, enemy, def.dmg + hero.atk * 0.7 + lvl * 18, true);
         }
       }
-      pushLog(state, 'COMBAT', \`«\${def.name}» — мгновенный теневой рывок\`);
+      pushLog(state, 'COMBAT', `«${def.name}» — мгновенный теневой рывок`);
       break;
     }
     case 'INTERACT': {
@@ -1669,7 +1673,7 @@ export function stepSimulation(
       hero.hp = Math.min(hero.maxHp, hero.hp + heal);
       state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: hero.x, y: hero.y, radius: 1.8, ttl: 0.75, maxTtl: 0.75 });
       if (actualHeal > 0) {
-        state.floatingTexts.push({ id: nextUid('ft'), x: hero.x, y: hero.y - 0.7, text: \`+\${actualHeal} HP\`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
+        state.floatingTexts.push({ id: nextUid('ft'), x: hero.x, y: hero.y - 0.7, text: `+${actualHeal} HP`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
       }
     }
   }
