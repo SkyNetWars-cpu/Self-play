@@ -17,6 +17,9 @@ export type VirtualKey =
   | 'SKILL_9'
   | 'SKILL_Q'
   | 'SKILL_E'
+  | 'SKILL_R'
+  | 'SKILL_F'
+  | 'SKILL_G'
   | 'POTION_HP'
   | 'POTION_MP'
   | 'INTERACT';
@@ -160,6 +163,8 @@ export interface HeroState {
   titanPowerTimer: number;
   blizzardTimer?: number;
   blizzardPulseTimer?: number;
+  regenerationTimer?: number;
+  regenerationPulseTimer?: number;
   attackCooldown: number;
   potionCooldown: number;
   hurtTimer: number;
@@ -247,7 +252,7 @@ export interface FloatingText {
 
 export interface VisualEffect {
   id: string;
-  kind: 'SLASH' | 'AVALANCHE' | 'FIRE_NOVA' | 'ICE_LANCE' | 'LIGHTNING' | 'BLIZZARD' | 'LEVEL_UP' | 'HEAL';
+  kind: 'SLASH' | 'AVALANCHE' | 'FIRE_NOVA' | 'ICE_LANCE' | 'LIGHTNING' | 'BLIZZARD' | 'LEVEL_UP' | 'HEAL' | 'ARCANE' | 'SHADOW' | 'REGEN';
   x: number;
   y: number;
   radius: number;
