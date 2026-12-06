@@ -1048,8 +1048,10 @@ function checkQuestReadyState(state: SimulationState, db: GameDatabase): void {
   }
 }
 
-function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: EnemyEntity): void {
-  const { hero } = state;
+function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: EnemyEntity, killer: HeroState): void {
+  if (enemy.deathHandled) return;
+  enemy.deathHandled = true;
+  const hero = killer;
   hero.kills += 1;
   hero.gold += enemy.gold;
   awardXpAndCheckLevel(state, db, enemy.xp);
@@ -1106,9 +1108,12 @@ export function damageEnemy(
   db: GameDatabase,
   enemy: EnemyEntity,
   rawDamage: number,
-  isSkill = false
+  isSkill = false,
+  attacker: HeroState = state.hero
 ): void {
-  const { hero } = state;
+  // Dead enemies must never receive more damage or trigger rewards twice.
+  if (!enemy || enemy.hp <= 0 || enemy.deathHandled || !Number.isFinite(rawDamage) || rawDamage <= 0) return;
+  const hero = attacker;
   const isCrit = Math.random() * 100 < hero.critChance;
   const variance = 0.88 + Math.random() * 0.24;
   const mitigated = Math.max(4, rawDamage * variance - enemy.def * 0.42);
@@ -1138,7 +1143,8 @@ export function damageEnemy(
   else soundFx.slash();
 
   if (enemy.hp <= 0) {
-    handleEnemyKilled(state, db, enemy);
+    enemy.hp = 0;
+    handleEnemyKilled(state, db, enemy, hero);
   }
 }
 
@@ -1717,20 +1723,19 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
     if ((d <= 4.8 && skillIndex !== undefined) || d <= 1.55) {
       ally.dir = dirFromDelta(target.x - ally.x, target.y - ally.y);
       ally.animState = 'ATTACK'; companion.attackTimer = 0.62;
-      const previousHero = state.hero; state.hero = ally;
-      try {
-        if (skillIndex !== undefined && d <= 4.8) {
-          const skill = db.skills[skillIndex]; ally.mp -= skill?.mpCost || 0;
-          ally.skillCooldowns[skillIndex] = skill?.cooldown || 5;
-          damageEnemy(state, db, target, (skill?.dmg || 55) + ally.atk * 1.1, true);
-          state.effects.push({ id: nextUid('fx'), kind: 'ICE_LANCE', x: target.x, y: target.y, radius: 1.25, ttl: 0.55, maxTtl: 0.55 });
-        } else damageEnemy(state, db, target, ally.atk, false);
-      } finally { state.hero = previousHero; }
+      if (skillIndex !== undefined && d <= 4.8) {
+        const skill = db.skills[skillIndex]; ally.mp -= skill?.mpCost || 0;
+        ally.skillCooldowns[skillIndex] = skill?.cooldown || 5;
+        damageEnemy(state, db, target, (skill?.dmg || 55) + ally.atk * 1.1, true, ally);
+        state.effects.push({ id: nextUid('fx'), kind: 'ICE_LANCE', x: target.x, y: target.y, radius: 1.25, ttl: 0.55, maxTtl: 0.55 });
+      } else damageEnemy(state, db, target, ally.atk, false, ally);
       return;
     }
   }
 
   // The scout leaves formation to collect nearby drops and resources.
+  // Keep route planning bounded when combat creates many drops at once.
+  // Nearby objectives are enough; distant loot remains available for later passes.
   const routeObjectives = target ? [] : buildRouteNetwork(map, ally.x, ally.y, [
     ...state.resources.filter(r => !r.collected).map(r => ({
       id: r.uid,
@@ -1742,7 +1747,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
       id: d.uid, kind: 'LOOT' as const, x: d.x, y: d.y,
       urgency: d.isChest ? 3 : 0,
     })),
-  ]);
+  ].sort((a, b) => Math.hypot(a.x - ally.x, a.y - ally.y) - Math.hypot(b.x - ally.x, b.y - ally.y)).slice(0, 16));
   const bestObjective = routeObjectives[0];
   const objective = bestObjective
     ? { x: bestObjective.x, y: bestObjective.y, kind: bestObjective.kind === 'LOOT' ? 'LOOT' as const : 'RESOURCE' as const }
