@@ -36,6 +36,7 @@ function readSavedGame(mapCount: number): StoredGame | null {
       !sim.hero ||
       !Array.isArray(sim.enemies) ||
       !Array.isArray(sim.visitedMaps) ||
+      !parsed.botMemory ||
       !Number.isInteger(sim.currentMapId) ||
       sim.currentMapId < 0 ||
       sim.currentMapId >= mapCount
