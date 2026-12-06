@@ -146,6 +146,7 @@ export interface HeroState {
   def: number;
   critChance: number;
   lifesteal: number;
+  moveSpeedBonus?: number;
   gold: number;
   kills: number;
   deaths: number;
