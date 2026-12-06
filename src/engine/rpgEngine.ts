@@ -906,12 +906,21 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
     exploredCells: {},
     hero,
     companion: {
-      name: 'Напарник',
-      hero: { ...(JSON.parse(JSON.stringify(hero)) as HeroState), x: 8, y: 12, gold: 0, kills: 0, deaths: 0, questsCompletedCount: 0, chestsOpened: 0, herbsCollected: 0 },
-      path: [],
-      repathTimer: 0,
-      attackTimer: 0,
-      lastMapId: 1,
+      name: 'Тарен · Следопыт',
+      personality: 'SCOUT',
+      hero: {
+        ...(JSON.parse(JSON.stringify(hero)) as HeroState),
+        x: 8, y: 12, level: 1, xp: 0, xpNext: 120,
+        baseStr: 9, baseAgi: 15, atk: Math.max(18, Math.round(hero.atk * 0.82)),
+        def: Math.max(8, Math.round(hero.def * 0.9)),
+        maxHp: 170, hp: 170, maxMp: 115, mp: 115, gold: 80,
+        kills: 0, deaths: 0, questsCompletedCount: 0, chestsOpened: 0, herbsCollected: 0,
+        skillPoints: 0,
+        skillLevels: db.skills.map((_, idx) => [3, 13, 15].includes(idx) ? 1 : 0),
+        skillCooldowns: db.skills.map(() => 0),
+        inventory: JSON.parse(JSON.stringify(inventory)),
+      },
+      path: [], repathTimer: 0, attackTimer: 0, lastMapId: 1,
     },
     enemies: [],
     drops: [],
@@ -1644,177 +1653,151 @@ export function applyVirtualKey(
 
 
 export function updateCompanionAI(state: SimulationState, maps: MapData[], db: GameDatabase, dt: number): void {
-  const companion = state.companion;
-  const ally = companion?.hero;
-  const map = maps[state.currentMapId];
+  const companion = state.companion, ally = companion?.hero, map = maps[state.currentMapId];
   if (!companion || !ally || !map || state.phase !== 'PLAYING' || ally.hp <= 0) return;
 
-  if (companion.lastMapId !== state.currentMapId) {
-    companion.lastMapId = state.currentMapId;
-    companion.path = [];
-    companion.repathTimer = 0;
+  // Upgrade legacy saved clones into an independent scout without deleting their progress.
+  if (companion.personality !== 'SCOUT') {
+    const hpRatio = ally.hp / Math.max(1, ally.maxHp), mpRatio = ally.mp / Math.max(1, ally.maxMp);
+    const level = Math.max(1, ally.level || 1);
+    companion.name = 'Тарен · Следопыт';
+    companion.personality = 'SCOUT';
+    ally.baseStr = 9 + (level - 1) * 2;
+    ally.baseAgi = 15 + (level - 1) * 3;
+    ally.atk = Math.max(18, Math.round(ally.atk * 0.88));
+    ally.def = Math.max(8, Math.round(ally.def * 0.9));
+    ally.maxHp = Math.round(170 + (level - 1) * 24);
+    ally.maxMp = Math.round(115 + (level - 1) * 9);
+    ally.hp = Math.max(1, Math.round(ally.maxHp * hpRatio));
+    ally.mp = Math.round(ally.maxMp * mpRatio);
+    ally.skillLevels = db.skills.map((_, i) => [3, 13, 15].includes(i) ? 1 : 0);
+    ally.skillCooldowns = db.skills.map((_, i) => ally.skillCooldowns?.[i] || 0);
+    ally.skillPoints = 0;
   }
-
+  if (companion.lastMapId !== state.currentMapId) {
+    companion.lastMapId = state.currentMapId; companion.path = []; companion.repathTimer = 0;
+  }
   companion.attackTimer = Math.max(0, companion.attackTimer - dt);
   companion.repathTimer = Math.max(0, companion.repathTimer - dt);
-  ally.hp = Math.min(ally.maxHp, ally.hp + (1.2 + ally.level * 0.2) * dt);
-  ally.mp = Math.min(ally.maxMp, ally.mp + (1.4 + ally.level * 0.2) * dt);
+  ally.hp = Math.min(ally.maxHp, ally.hp + (1.5 + ally.level * 0.22) * dt);
+  ally.mp = Math.min(ally.maxMp, ally.mp + (1.6 + ally.level * 0.2) * dt);
   ally.hurtTimer = Math.max(0, ally.hurtTimer - dt);
   ally.animTimer = Math.max(0, ally.animTimer - dt);
-  for (let i = 0; i < ally.skillCooldowns.length; i++) {
-    ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
+  ally.attackCooldown = Math.max(0, ally.attackCooldown - dt);
+  for (let i = 0; i < ally.skillCooldowns.length; i++) ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
+
+  const heroDistance = Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y);
+  const target = state.enemies.filter(e => e.hp > 0)
+    .map(enemy => ({ enemy, d: Math.hypot(enemy.x - ally.x, enemy.y - ally.y), hd: Math.hypot(enemy.x - state.hero.x, enemy.y - state.hero.y) }))
+    .filter(v => v.d <= 16 || v.hd <= 12)
+    .sort((a,b) => Math.min(a.d,a.hd*0.78)-Math.min(b.d,b.hd*0.78))[0]?.enemy;
+
+  // Self-healing is a separate decision, not a copy of the hero's action.
+  if (ally.hp < ally.maxHp * 0.58 && (ally.skillLevels[13] || 0) > 0 &&
+      (ally.skillCooldowns[13] || 0) <= 0 && ally.mp >= (db.skills[13]?.mpCost || 38)) {
+    const skill = db.skills[13], heal = Math.round(ally.maxHp * 0.32);
+    ally.mp -= skill?.mpCost || 38; ally.skillCooldowns[13] = skill?.cooldown || 18;
+    ally.hp = Math.min(ally.maxHp, ally.hp + heal);
+    state.effects.push({ id: nextUid('fx'), kind: 'HEAL', x: ally.x, y: ally.y, radius: 1.8, ttl: 0.8, maxTtl: 0.8 });
+    state.floatingTexts.push({ id: nextUid('ft'), x: ally.x, y: ally.y - 0.7, text: `+${heal} HP`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
+    return;
   }
 
-  const distanceToHero = Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y);
-  const target = state.enemies
-    .filter((enemy) => enemy.hp > 0)
-    .map((enemy) => ({
-      enemy,
-      allyDistance: Math.hypot(enemy.x - ally.x, enemy.y - ally.y),
-      heroDistance: Math.hypot(enemy.x - state.hero.x, enemy.y - state.hero.y),
-    }))
-    .filter(({ allyDistance, heroDistance }) => allyDistance <= 14 || heroDistance <= 14)
-    .sort((a, b) =>
-      Math.min(a.allyDistance, a.heroDistance * 0.82) -
-      Math.min(b.allyDistance, b.heroDistance * 0.82)
-    )[0]?.enemy;
-
-  const moveTarget = target
-    ? { x: target.x, y: target.y, stopDistance: 1.15 }
-    : distanceToHero > 1.35
-      ? { x: state.hero.x, y: state.hero.y, stopDistance: 1.0 }
-      : null;
-
-  if (target && Math.hypot(target.x - ally.x, target.y - ally.y) <= 1.55) {
-    ally.dir = dirFromDelta(target.x - ally.x, target.y - ally.y);
-    ally.animState = 'ATTACK';
-    if (companion.attackTimer <= 0) {
-      companion.attackTimer = 0.62;
-      const skillIndex = ally.skillLevels
-        .map((level, index) => ({ level, index, skill: db.skills[index] }))
-        .filter(({ level, skill, index }) =>
-          level > 0 && skill?.type === 'active' && (skill.dmg || 0) > 0 &&
-          (ally.skillCooldowns[index] || 0) <= 0 && ally.mp >= (skill.mpCost || 0)
-        )
-        .sort((a, b) => (b.skill?.dmg || 0) - (a.skill?.dmg || 0))[0]?.index ?? -1;
-
-      const previousHero = state.hero;
-      state.hero = ally;
+  if (target && companion.attackTimer <= 0) {
+    const d = Math.hypot(target.x - ally.x, target.y - ally.y);
+    const skillIndex = [3,15].find(i => (ally.skillLevels[i] || 0) > 0 &&
+      (ally.skillCooldowns[i] || 0) <= 0 && ally.mp >= (db.skills[i]?.mpCost || 0));
+    if ((d <= 4.8 && skillIndex !== undefined) || d <= 1.55) {
+      ally.dir = dirFromDelta(target.x - ally.x, target.y - ally.y);
+      ally.animState = 'ATTACK'; companion.attackTimer = 0.62;
+      const previousHero = state.hero; state.hero = ally;
       try {
-        if (skillIndex >= 0) {
-          const skill = db.skills[skillIndex];
-          if (skill) {
-            ally.mp -= skill.mpCost || 0;
-            ally.skillCooldowns[skillIndex] = skill.cooldown || 5;
-            damageEnemy(state, db, target, (skill.dmg || 30) + ally.atk * 1.1, true);
-          } else {
-            damageEnemy(state, db, target, ally.atk, false);
-          }
-          state.effects.push({ id: nextUid('fx'), kind: 'SLASH', x: target.x, y: target.y, radius: 1.35, ttl: 0.5, maxTtl: 0.5 });
-        } else {
-          damageEnemy(state, db, target, ally.atk * (0.9 + Math.random() * 0.2), false);
-        }
-      } finally {
-        state.hero = previousHero;
-      }
+        if (skillIndex !== undefined && d <= 4.8) {
+          const skill = db.skills[skillIndex]; ally.mp -= skill?.mpCost || 0;
+          ally.skillCooldowns[skillIndex] = skill?.cooldown || 5;
+          damageEnemy(state, db, target, (skill?.dmg || 55) + ally.atk * 1.1, true);
+          state.effects.push({ id: nextUid('fx'), kind: 'ICE_LANCE', x: target.x, y: target.y, radius: 1.25, ttl: 0.55, maxTtl: 0.55 });
+        } else damageEnemy(state, db, target, ally.atk, false);
+      } finally { state.hero = previousHero; }
       return;
     }
   }
 
-  if (!moveTarget) {
-    companion.path = [];
-    ally.animState = 'IDLE';
-    return;
+  // The scout leaves formation to collect nearby drops and resources.
+  const drops = state.drops.filter(d => !d.isChest && Math.hypot(d.x-ally.x,d.y-ally.y) <= 9)
+    .sort((a,b) => Math.hypot(a.x-ally.x,a.y-ally.y)-Math.hypot(b.x-ally.x,b.y-ally.y));
+  const resources = state.resources.filter(r => !r.collected && Math.hypot(r.x-ally.x,r.y-ally.y) <= 9)
+    .sort((a,b) => Math.hypot(a.x-ally.x,a.y-ally.y)-Math.hypot(b.x-ally.x,b.y-ally.y));
+  const drop = drops[0], resource = resources[0];
+  let objective: {x:number;y:number;kind:'LOOT'|'RESOURCE'} | null = null;
+  if (drop && (!resource || Math.hypot(drop.x-ally.x,drop.y-ally.y) <= Math.hypot(resource.x-ally.x,resource.y-ally.y)))
+    objective = {x:drop.x,y:drop.y,kind:'LOOT'};
+  else if (resource) objective = {x:resource.x,y:resource.y,kind:'RESOURCE'};
+
+  let goal: {x:number;y:number;stop:number} | null = target
+    ? {x:target.x,y:target.y,stop:1.15}
+    : objective ? {x:objective.x,y:objective.y,stop:0.85}
+    : heroDistance > 4.5 ? {x:state.hero.x,y:state.hero.y,stop:2}
+    : null;
+
+  if (objective && Math.hypot(objective.x-ally.x,objective.y-ally.y) <= 1.5) {
+    const previousHero = state.hero; state.hero = ally;
+    try { applyVirtualKey(state, 'INTERACT', maps, db, dt); }
+    finally { state.hero = previousHero; }
+    companion.path = []; companion.repathTimer = 0; return;
   }
 
-  // Connected-component BFS guarantees a route through walkable cells and
-  // chooses a reachable stopping tile beside the enemy/player.
+  // If no nearby task exists, scout the nearest unexplored reachable cell.
+  if (!goal && !objective) {
+    const seen = new Set(state.exploredCells[map.id] || []);
+    const reachable = computeReachableMask(map, ally.x, ally.y);
+    let best: [number,number] | null = null, bestD = Infinity;
+    for (let y=1;y<map.h-1;y++) for(let x=1;x<map.w-1;x++) {
+      if(reachable[y*map.w+x]!==1 || seen.has(`${x},${y}`)) continue;
+      const d=Math.hypot(x-ally.x,y-ally.y);
+      if(d>4.8 && d<bestD){bestD=d;best=[x,y];}
+    }
+    if(best) goal={x:best[0],y:best[1],stop:0.7};
+  }
+
+  if (!goal) { companion.path=[]; ally.animState='IDLE'; return; }
+
+  // Full-map BFS pathfinding; the scout does not rely on the hero's local view.
   if (companion.repathTimer <= 0) {
-    const sx = Math.max(0, Math.min(map.w - 1, Math.round(ally.x)));
-    const sy = Math.max(0, Math.min(map.h - 1, Math.round(ally.y)));
-    const startKey = sy * map.w + sx;
-    const total = map.w * map.h;
-    const previous = new Int32Array(total).fill(-1);
-    const visited = new Uint8Array(total);
-    const queue = new Int32Array(total);
-    let head = 0, tail = 0;
-    queue[tail++] = startKey;
-    visited[startKey] = 1;
-    let goalKey = -1;
-    let bestKey = startKey;
-    let bestDistance = Math.hypot(sx - moveTarget.x, sy - moveTarget.y);
-    const dirs: [number, number][] = [[0, -1], [0, 1], [-1, 0], [1, 0]];
-
-    while (head < tail) {
-      const key = queue[head++];
-      const x = key % map.w;
-      const y = Math.floor(key / map.w);
-      const distance = Math.hypot(x - moveTarget.x, y - moveTarget.y);
-      if (distance < bestDistance) { bestDistance = distance; bestKey = key; }
-      if (distance <= moveTarget.stopDistance) { goalKey = key; break; }
-
-      for (const [dx, dy] of dirs) {
-        const nx = x + dx, ny = y + dy;
-        if (nx < 0 || ny < 0 || nx >= map.w || ny >= map.h || map.walk[ny]?.[nx] !== 1) continue;
-        const nextKey = ny * map.w + nx;
-        if (visited[nextKey]) continue;
-        visited[nextKey] = 1;
-        previous[nextKey] = key;
-        queue[tail++] = nextKey;
-      }
+    const sx=Math.max(0,Math.min(map.w-1,Math.round(ally.x))), sy=Math.max(0,Math.min(map.h-1,Math.round(ally.y)));
+    const start=sy*map.w+sx, total=map.w*map.h, prev=new Int32Array(total).fill(-1);
+    const seen=new Uint8Array(total), queue=new Int32Array(total); let head=0,tail=0;
+    queue[tail++]=start; seen[start]=1; let end=-1,best=start;
+    let bestD=Math.hypot(sx-goal.x,sy-goal.y);
+    const dirs:[[number,number],[number,number],[number,number],[number,number]]=[[0,-1],[0,1],[-1,0],[1,0]];
+    while(head<tail){
+      const k=queue[head++],x=k%map.w,y=Math.floor(k/map.w),d=Math.hypot(x-goal.x,y-goal.y);
+      if(d<bestD){bestD=d;best=k;} if(d<=goal.stop){end=k;break;}
+      for(const [dx,dy] of dirs){const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=map.w||ny>=map.h||map.walk[ny]?.[nx]!==1)continue;
+        const nk=ny*map.w+nx;if(seen[nk])continue;seen[nk]=1;prev[nk]=k;queue[tail++]=nk;}
     }
-
-    if (goalKey < 0 && bestKey !== startKey) goalKey = bestKey;
-    const route: [number, number][] = [];
-    if (goalKey >= 0 && goalKey !== startKey) {
-      let cursor = goalKey;
-      while (cursor !== startKey && cursor >= 0 && route.length < total) {
-        route.push([cursor % map.w, Math.floor(cursor / map.w)]);
-        cursor = previous[cursor];
-      }
-      if (cursor === startKey) route.reverse();
-      else route.length = 0;
-    }
-    companion.path = route;
-    companion.repathTimer = 0.16;
+    if(end<0 && best!==start)end=best;
+    const route:[number,number][]=[];
+    if(end>=0 && end!==start){let k=end;while(k!==start&&k>=0&&route.length<total){route.push([k%map.w,Math.floor(k/map.w)]);k=prev[k];}
+      if(k===start)route.reverse();else route.length=0;}
+    companion.path=route; companion.repathTimer=0.18;
   }
+  while(companion.path.length && Math.hypot(companion.path[0][0]-ally.x,companion.path[0][1]-ally.y)<0.18) companion.path.shift();
+  const waypoint=companion.path[0];
+  if(!waypoint){ally.animState='IDLE';companion.repathTimer=0.04;return;}
+  const dx=waypoint[0]-ally.x,dy=waypoint[1]-ally.y,dist=Math.hypot(dx,dy)||1,step=Math.min(dist,4.9*dt);
+  const nx=ally.x+dx/dist*step,ny=ally.y+dy/dist*step;
+  if(isWalkable(map,nx,ny)){ally.x=nx;ally.y=ny;}
+  else if(isWalkable(map,nx,ally.y))ally.x=nx;
+  else if(isWalkable(map,ally.x,ny))ally.y=ny;
+  else {companion.path=[];companion.repathTimer=0;ally.animState='IDLE';return;}
+  ally.dir=dirFromDelta(dx,dy);ally.animState='WALK';
 
-  while (companion.path.length &&
-    Math.hypot(companion.path[0][0] - ally.x, companion.path[0][1] - ally.y) < 0.18) {
-    companion.path.shift();
-  }
-
-  const waypoint = companion.path[0];
-  if (!waypoint) {
-    ally.animState = 'IDLE';
-    companion.repathTimer = Math.min(companion.repathTimer, 0.04);
-    return;
-  }
-
-  const dx = waypoint[0] - ally.x, dy = waypoint[1] - ally.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  const step = Math.min(dist, 4.6 * dt);
-  const nx = ally.x + (dx / dist) * step;
-  const ny = ally.y + (dy / dist) * step;
-
-  if (isWalkable(map, nx, ny)) {
-    ally.x = nx; ally.y = ny;
-  } else if (Math.abs(dx) > Math.abs(dy) && isWalkable(map, nx, ally.y)) {
-    ally.x = nx;
-  } else if (isWalkable(map, ally.x, ny)) {
-    ally.y = ny;
-  } else if (isWalkable(map, nx, ally.y)) {
-    ally.x = nx;
-  } else {
-    companion.path = [];
-    companion.repathTimer = 0;
-    ally.animState = 'IDLE';
-    return;
-  }
-
-  ally.dir = dirFromDelta(dx, dy);
-  ally.animState = 'WALK';
+  // Reveal fog from the companion's actual position, sharing discoveries with the hero.
+  const previousHero=state.hero;state.hero=ally;
+  try { revealFogAroundHero(state,map); } finally { state.hero=previousHero; }
 }
+
 export function stepSimulation(
   state: SimulationState,
   maps: MapData[],
