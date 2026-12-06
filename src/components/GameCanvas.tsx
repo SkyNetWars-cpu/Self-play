@@ -77,6 +77,31 @@ function drawHdAtlasSprite(
   return true;
 }
 
+function drawCompositeFrame(
+  ctx: CanvasRenderingContext2D,
+  atlas: AtlasData,
+  compId: number,
+  actorId: number,
+  centerX: number,
+  centerY: number,
+  scale: number,
+  showBuffSparkles: boolean
+): boolean {
+  const comp = atlas.composites[compId];
+  if (!comp || comp.length === 0) return false;
+  let drewParts = 0;
+  for (const [spIdx, dx, dy] of comp) {
+    if (Math.abs(dx) > 220 || Math.abs(dy) > 220) continue;
+    if (!showBuffSparkles && actorId === 34 && BUFF_AURA_SPRITES.has(spIdx)) continue;
+    const sp = atlas.sprites[spIdx];
+    if (!sp) continue;
+    const px = centerX + dx * scale - (sp[4] * scale) / 2;
+    const py = centerY + dy * scale - (sp[5] * scale) / 2;
+    if (drawHdAtlasSprite(ctx, atlas, spIdx, px, py, scale)) drewParts++;
+  }
+  return drewParts > 0;
+}
+
 function drawCompositeActor(
   ctx: CanvasRenderingContext2D,
   atlas: AtlasData,
@@ -86,29 +111,39 @@ function drawCompositeActor(
   centerX: number,
   centerY: number,
   scale: number,
-  showBuffSparkles = false
+  showBuffSparkles = false,
+  interpolateFrames = false
 ): boolean {
   const actorStates = atlas.actors[actorId];
   if (!actorStates || actorStates.length === 0) return false;
   const safeState = actorStates[stateIdx % actorStates.length] || actorStates[0];
   if (!safeState || safeState.length === 0) return false;
-  const compId = safeState[Math.floor(frameTick) % safeState.length];
-  const comp = atlas.composites[compId];
-  if (!comp || comp.length === 0) return false;
 
-  let drewParts = 0;
-  for (const [spIdx, dx, dy] of comp) {
-    if (Math.abs(dx) > 220 || Math.abs(dy) > 220) continue;
-    if (!showBuffSparkles && actorId === 34 && BUFF_AURA_SPRITES.has(spIdx)) continue;
-    const sp = atlas.sprites[spIdx];
-    if (!sp) continue;
-    const px = centerX + dx * scale - (sp[4] * scale) / 2;
-    const py = centerY + dy * scale - (sp[5] * scale) / 2;
-    if (drawHdAtlasSprite(ctx, atlas, spIdx, px, py, scale)) {
-      drewParts++;
-    }
+  if (!interpolateFrames || safeState.length < 2 || !Number.isFinite(frameTick)) {
+    const frameIndex = ((Math.floor(frameTick) % safeState.length) + safeState.length) % safeState.length;
+    return drawCompositeFrame(ctx, atlas, safeState[frameIndex], actorId, centerX, centerY, scale, showBuffSparkles);
   }
-  return drewParts > 0;
+
+  // Blend adjacent atlas poses at the same anchor point. This softens the hard
+  // frame cuts without changing gameplay timing or the original sprite artwork.
+  const framePosition = ((frameTick % safeState.length) + safeState.length) % safeState.length;
+  const currentIndex = Math.floor(framePosition);
+  const nextIndex = (currentIndex + 1) % safeState.length;
+  const rawBlend = framePosition - currentIndex;
+  const blend = rawBlend * rawBlend * (3 - 2 * rawBlend);
+  const currentAlpha = ctx.globalAlpha;
+
+  ctx.save();
+  ctx.globalAlpha = currentAlpha * (1 - blend);
+  const drewCurrent = drawCompositeFrame(
+    ctx, atlas, safeState[currentIndex], actorId, centerX, centerY, scale, showBuffSparkles
+  );
+  ctx.globalAlpha = currentAlpha * blend;
+  const drewNext = drawCompositeFrame(
+    ctx, atlas, safeState[nextIndex], actorId, centerX, centerY, scale, showBuffSparkles
+  );
+  ctx.restore();
+  return drewCurrent || drewNext;
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -543,16 +578,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const dirOff = HERO_DIR_OFFSET[hero.dir];
       let actorStateIdx = dirOff; // 0..3 IDLE
-      let frameTick = timeSec * 2.2;
+      let frameTick = timeSec * 1.8;
       if (hero.animState === 'ATTACK') {
         actorStateIdx = 12 + dirOff;
-        frameTick = Math.min(6, Math.max(0, Math.floor(((0.34 - hero.animTimer) / 0.34) * 7)));
+        frameTick = Math.min(6, Math.max(0, ((0.34 - hero.animTimer) / 0.34) * 7));
       } else if (hero.animState === 'CAST') {
         actorStateIdx = 20 + dirOff;
-        frameTick = Math.min(9, Math.max(0, Math.floor(((0.42 - hero.animTimer) / 0.42) * 10)));
+        frameTick = Math.min(9, Math.max(0, ((0.42 - hero.animTimer) / 0.42) * 10));
       } else if (hero.animState === 'WALK') {
         actorStateIdx = 4 + dirOff;
-        frameTick = timeSec * 9.5;
+        frameTick = timeSec * 7.5;
       }
 
       const drewHero = drawCompositeActor(
@@ -564,7 +599,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         hx,
         hy,
         ACTOR_SCALE,
-        hero.titanPowerTimer > 0 || hero.lightningShieldOn
+        hero.titanPowerTimer > 0 || hero.lightningShieldOn,
+        true
       );
 
       if (!drewHero) {
