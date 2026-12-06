@@ -1,4 +1,4 @@
-export type GamePhase = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'GAME_OVER';
+export type GamePhase = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'GAME_OVER' | 'VICTORY';
 
 // Authentic J2ME actor state order from atlas.json:
 // 0 = UP (North), 1 = LEFT (West), 2 = DOWN (South), 3 = RIGHT (East)

@@ -600,7 +600,7 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     maxHp,
     atk: Math.max(10, Math.round(def.atk * scale * (def.isBoss ? 1.0 : 1.5))),
     def: Math.max(2, Math.round(def.def * scale)),
-    xp: Math.max(9, Math.round(def.xp * scale)),
+    xp: Math.max(15, Math.round(def.xp * scale * 3)),
     gold: Math.max(6, Math.round(def.gold * scale)),
     aggro: false,
     attackCooldown: 0.4 + Math.random() * 0.5,
@@ -935,13 +935,18 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
   return state;
 }
 
+/** Опыт до следующего уровня: степенная кривая, чтобы 45-й уровень из заданий был достижим. */
+export function xpForNextLevel(level: number): number {
+  return Math.round(60 + 40 * Math.pow(level, 1.65));
+}
+
 function awardXpAndCheckLevel(state: SimulationState, db: GameDatabase, xpGain: number): void {
   const { hero } = state;
   hero.xp += xpGain;
   while (hero.xp >= hero.xpNext) {
     hero.xp -= hero.xpNext;
     hero.level += 1;
-    hero.xpNext = Math.round(hero.xpNext * 1.38 + 45);
+    hero.xpNext = xpForNextLevel(hero.level);
     hero.baseStr += 3;
     hero.baseAgi += 2;
     hero.skillPoints += 1;
@@ -1013,6 +1018,9 @@ export function completeCurrentQuest(state: SimulationState, db: GameDatabase): 
     state.questItemsNeeded = 2;
     const nextQ = db.quests[state.activeQuestIdx];
     pushLog(state, 'QUEST', `Новое задание: «${nextQ.name}»`);
+  } else {
+    state.phase = 'VICTORY';
+    pushLog(state, 'SYSTEM', 'Все задания выполнены — Бурхан прошёл игру!');
   }
   soundFx.levelUp();
 }
