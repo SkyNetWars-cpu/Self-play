@@ -113,7 +113,7 @@ export function normalizeDatabase(db: GameDatabase): GameDatabase {
       .sort((a, b) => (cat === 7 ? a.price - b.price : itemPowerScore(a) - itemPowerScore(b)) || a.id - b.id);
     const n = items.length;
     items.forEach((it, rank) => {
-      it.reqLevel = n <= 1 ? lo : Math.round(lo + ((hi - lo) * rank) / (n - 1));
+      it.reqLevel = n <= 1 ? lo : Math.round(lo + (hi - lo) * Math.pow(rank / (n - 1), 1.8));
     });
   }
   return db;
@@ -180,9 +180,9 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   hero.maxHp = Math.max(120, 100 + (hero.level - 1) * 24 + totalStr * 3 + bonusHp);
   hero.maxMp = Math.max(60, 60 + (hero.level - 1) * 10 + bonusMp);
 
-  const rawAtk = 10 + hero.level * 2 + Math.floor(totalStr * 1.2) + Math.floor(totalAgi * 0.4) + bonusAtk;
+  const rawAtk = 10 + hero.level * 2 + Math.floor(totalStr * 0.45) + Math.floor(totalAgi * 0.2) + bonusAtk * 0.5;
   const rawDef =
-    (4 + hero.level * 1.2 + Math.floor(totalAgi * 0.5) + bonusDef) * (1 + passiveArmorLvl * 0.2);
+    (4 + hero.level * 1.2 + Math.floor(totalAgi * 0.25) + bonusDef * 0.4) * (1 + passiveArmorLvl * 0.2);
 
   hero.atk = hero.titanPowerTimer > 0 ? Math.round(rawAtk * 1.42) : Math.round(rawAtk);
   hero.def = hero.titanPowerTimer > 0 ? Math.round(rawDef * 1.32) : Math.round(rawDef);
@@ -584,7 +584,7 @@ function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
 
 function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
   const scale = def.isBoss ? 1.0 : 1 + Math.max(0, mapTier - 1) * 0.03;
-  const maxHp = Math.max(45, Math.round(def.hp * scale));
+  const maxHp = Math.max(60, Math.round(def.hp * scale * (def.isBoss ? 1.0 : 1.9)));
   return {
     uid: nextUid('mob'),
     defId: def.id,
@@ -598,7 +598,7 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     dir: 2, // Default face down
     hp: maxHp,
     maxHp,
-    atk: Math.max(8, Math.round(def.atk * scale)),
+    atk: Math.max(10, Math.round(def.atk * scale * (def.isBoss ? 1.0 : 1.5))),
     def: Math.max(2, Math.round(def.def * scale)),
     xp: Math.max(9, Math.round(def.xp * scale)),
     gold: Math.max(6, Math.round(def.gold * scale)),
@@ -828,8 +828,14 @@ export function revealFogAroundHero(state: SimulationState, map: MapData): void 
 }
 
 export function createInitialSimulation(maps: MapData[], db: GameDatabase): SimulationState {
-  const starterWeapon = db.items.find((i) => i.cat === 1)?.id ?? null;
-  const starterArmor = db.items.find((i) => i.cat === 3)?.id ?? null;
+  normalizeDatabase(db);
+  const weakest = (cat: number): number | null => {
+    const list = db.items.filter((i) => i && i.cat === cat);
+    if (list.length === 0) return null;
+    return list.reduce((a, b) => (itemPowerScore(b) < itemPowerScore(a) ? b : a)).id;
+  };
+  const starterWeapon = weakest(1);
+  const starterArmor = weakest(3);
   const hpPot = db.items.find((i) => i.cat === 8 && i.hp > 0)?.id;
   const mpPot = db.items.find((i) => i.cat === 8 && i.mp > 0)?.id;
 
