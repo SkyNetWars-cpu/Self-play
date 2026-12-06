@@ -1,0 +1,6 @@
+{
+  "name": "Бурхан: Автономная RPG",
+  "description": "Автономная 2D Action-RPG по мотивам классической игры «Бурхан — Убийца Демонов»: бот с человеческой логикой сражается, собирает руны, торгует и проходит квесты.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

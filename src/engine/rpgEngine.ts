@@ -1,0 +1,1617 @@
+import {
+  AdaptiveTactic,
+  Direction,
+  EnemyEntity,
+  GameDatabase,
+  HeroState,
+  ItemDef,
+  LogEntry,
+  LootDrop,
+  MapData,
+  MonsterDef,
+  NpcEntity,
+  PortalPoint,
+  ResourceNode,
+  SimulationState,
+  VirtualKey,
+} from '../types/game';
+import { soundFx } from './audio';
+import {
+  computeReachableMask,
+  findNearestReachable,
+  findNearestWalkable,
+  isWalkable,
+} from './pathfinding';
+
+let uidCounter = 1;
+export function nextUid(prefix: string): string {
+  uidCounter += 1;
+  return `${prefix}_${uidCounter}`;
+}
+
+// Authentic J2ME direction order: 0=UP, 1=LEFT, 2=DOWN, 3=RIGHT
+export function dirFromDelta(dx: number, dy: number): Direction {
+  if (Math.abs(dy) >= Math.abs(dx)) {
+    return dy < 0 ? 0 : 2;
+  }
+  return dx < 0 ? 1 : 3;
+}
+
+export function formatTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function pushLog(
+  state: SimulationState,
+  category: LogEntry['category'],
+  message: string
+): void {
+  const entry: LogEntry = {
+    id: nextUid('log'),
+    timeStr: formatTime(state.elapsedSec),
+    category,
+    message,
+  };
+  state.logs = [entry, ...state.logs].slice(0, 80);
+}
+
+export function itemPowerScore(item: ItemDef): number {
+  return (
+    item.atk * 2.2 +
+    item.def * 1.8 +
+    item.str * 2.5 +
+    item.agi * 2.0 +
+    item.hp * 0.14 +
+    item.mp * 0.08 +
+    item.lifesteal * 4.5
+  );
+}
+
+export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
+  const passiveArmorLvl = hero.skillLevels[6] || 0;
+  const passivePotLvl = hero.skillLevels[7] || 0;
+  const passivePowerLvl = hero.skillLevels[8] || 0;
+  const passiveAgiLvl = hero.skillLevels[9] || 0;
+  const passiveMindLvl = hero.skillLevels[10] || 0;
+  const passiveBloodLvl = hero.skillLevels[11] || 0;
+  const passiveBladeLvl = hero.skillLevels[12] || 0;
+
+  let bonusHp = passivePotLvl * 26;
+  let bonusMp = passiveMindLvl * 18;
+  let bonusStr = passivePowerLvl * 3;
+  let bonusAgi = passiveAgiLvl * 3;
+  let bonusAtk = passiveBladeLvl * 5;
+  let bonusDef = passiveArmorLvl * 4;
+  let lifesteal = passiveBloodLvl * 2;
+
+  const equippedIds = [
+    hero.equipment.weapon,
+    hero.equipment.helm,
+    hero.equipment.armor,
+    hero.equipment.boots,
+    hero.equipment.belt,
+    hero.equipment.amulet,
+    ...hero.runes,
+  ];
+
+  for (const id of equippedIds) {
+    if (id == null) continue;
+    const item = db.items[id];
+    if (!item) continue;
+    bonusHp += item.hp;
+    bonusMp += item.mp;
+    bonusStr += item.str;
+    bonusAgi += item.agi;
+    bonusAtk += item.atk;
+    bonusDef += item.def;
+    lifesteal += item.lifesteal;
+  }
+
+  const totalStr = hero.baseStr + bonusStr;
+  const totalAgi = hero.baseAgi + bonusAgi;
+
+  const prevMaxHp = hero.maxHp || 180;
+  const prevMaxMp = hero.maxMp || 90;
+
+  hero.maxHp = Math.max(140, 150 + (hero.level - 1) * 32 + totalStr * 4 + bonusHp);
+  hero.maxMp = Math.max(70, 75 + (hero.level - 1) * 14 + bonusMp);
+
+  const rawAtk = 15 + hero.level * 3 + Math.floor(totalStr * 1.6) + Math.floor(totalAgi * 0.6) + bonusAtk;
+  const rawDef = 6 + hero.level * 1.5 + Math.floor(totalAgi * 0.7) + bonusDef;
+
+  hero.atk = hero.titanPowerTimer > 0 ? Math.round(rawAtk * 1.42) : Math.round(rawAtk);
+  hero.def = hero.titanPowerTimer > 0 ? Math.round(rawDef * 1.32) : Math.round(rawDef);
+  hero.critChance = Math.min(38, Math.round(8 + totalAgi * 0.45));
+  hero.lifesteal = Math.min(35, lifesteal);
+
+  if (hero.maxHp > prevMaxHp) {
+    hero.hp = Math.min(hero.maxHp, hero.hp + (hero.maxHp - prevMaxHp));
+  } else {
+    hero.hp = Math.min(hero.maxHp, hero.hp);
+  }
+  if (hero.maxMp > prevMaxMp) {
+    hero.mp = Math.min(hero.maxMp, hero.mp + (hero.maxMp - prevMaxMp));
+  } else {
+    hero.mp = Math.min(hero.maxMp, hero.mp);
+  }
+}
+
+function getSlotKeyForCat(cat: number): keyof HeroState['equipment'] | null {
+  switch (cat) {
+    case 1:
+      return 'weapon';
+    case 2:
+      return 'helm';
+    case 3:
+      return 'armor';
+    case 4:
+      return 'boots';
+    case 5:
+      return 'belt';
+    case 6:
+      return 'amulet';
+    default:
+      return null;
+  }
+}
+
+export function addInventoryItem(hero: HeroState, itemId: number, qty = 1): void {
+  const existing = hero.inventory.find((i) => i.itemId === itemId);
+  if (existing) {
+    existing.qty += qty;
+  } else {
+    hero.inventory.push({ uid: nextUid('inv'), itemId, qty });
+  }
+}
+
+export function removeInventoryItem(hero: HeroState, itemId: number, qty = 1): boolean {
+  const idx = hero.inventory.findIndex((i) => i.itemId === itemId);
+  if (idx === -1 || hero.inventory[idx].qty < qty) return false;
+  hero.inventory[idx].qty -= qty;
+  if (hero.inventory[idx].qty <= 0) {
+    hero.inventory.splice(idx, 1);
+  }
+  return true;
+}
+
+export function equipBestFromInventory(state: SimulationState, db: GameDatabase): boolean {
+  const { hero } = state;
+  let changed = false;
+
+  for (const inv of [...hero.inventory]) {
+    const item = db.items[inv.itemId];
+    if (!item || item.cat < 1 || item.cat > 6) continue;
+    if (hero.level < item.reqLevel) continue;
+    const slotKey = getSlotKeyForCat(item.cat);
+    if (!slotKey) continue;
+
+    const currentId = hero.equipment[slotKey];
+    const currentScore = currentId != null && db.items[currentId] ? itemPowerScore(db.items[currentId]) : -1;
+    const newScore = itemPowerScore(item);
+
+    if (newScore > currentScore) {
+      if (removeInventoryItem(hero, item.id, 1)) {
+        if (currentId != null) addInventoryItem(hero, currentId, 1);
+        hero.equipment[slotKey] = item.id;
+        changed = true;
+        pushLog(state, 'LOOT', `Надето: ${item.name} (+${item.atk} АТК / +${item.def} ЗАЩ)`);
+      }
+    }
+  }
+
+  for (const inv of [...hero.inventory]) {
+    const item = db.items[inv.itemId];
+    if (!item || item.cat !== 7) continue;
+    if (hero.level < item.reqLevel) continue;
+
+    const emptySocket = hero.runes.findIndex((r) => r === null);
+    if (emptySocket !== -1) {
+      if (removeInventoryItem(hero, item.id, 1)) {
+        hero.runes[emptySocket] = item.id;
+        changed = true;
+        pushLog(state, 'LOOT', `Руна вставлена в гнездо ${emptySocket + 1}: ${item.name}`);
+      }
+      continue;
+    }
+
+    let weakestIdx = -1;
+    let weakestScore = Infinity;
+    hero.runes.forEach((rId, idx) => {
+      const rScore = rId != null && db.items[rId] ? itemPowerScore(db.items[rId]) : 0;
+      if (rScore < weakestScore) {
+        weakestScore = rScore;
+        weakestIdx = idx;
+      }
+    });
+    if (weakestIdx !== -1 && itemPowerScore(item) > weakestScore + 4) {
+      const oldId = hero.runes[weakestIdx];
+      if (removeInventoryItem(hero, item.id, 1)) {
+        if (oldId != null) addInventoryItem(hero, oldId, 1);
+        hero.runes[weakestIdx] = item.id;
+        changed = true;
+        pushLog(state, 'LOOT', `Руна усилена: ${item.name}`);
+      }
+    }
+  }
+
+  if (changed) {
+    recomputeHeroStats(hero, db);
+    soundFx.loot();
+  }
+  return changed;
+}
+
+export function upgradeAdaptiveSkill(
+  state: SimulationState,
+  db: GameDatabase,
+  tactic: AdaptiveTactic
+): boolean {
+  const { hero } = state;
+  if (hero.skillPoints <= 0) return false;
+
+  // Adapt skill choice to current tactical needs
+  const order =
+    tactic === 'CAUTIOUS'
+      ? [6, 2, 7, 11, 3, 0, 1, 4, 5, 10, 9, 8, 12]
+      : tactic === 'BERSERK'
+      ? [0, 8, 12, 1, 2, 5, 3, 4, 11, 6, 7, 9, 10]
+      : [0, 2, 3, 6, 1, 4, 8, 11, 5, 7, 9, 10, 12];
+
+  for (const sIdx of order) {
+    const skill = db.skills[sIdx];
+    if (!skill) continue;
+    const curLvl = hero.skillLevels[sIdx] || 0;
+    if (curLvl < 5) {
+      hero.skillLevels[sIdx] = curLvl + 1;
+      hero.skillPoints -= 1;
+      recomputeHeroStats(hero, db);
+      pushLog(state, 'SYSTEM', `Изучен навык «${skill.name}» (ур. ${curLvl + 1})`);
+      soundFx.levelUp();
+      return true;
+    }
+  }
+  return false;
+}
+
+export function countPotions(hero: HeroState, db: GameDatabase, kind: 'HP' | 'MP'): number {
+  let total = 0;
+  for (const inv of hero.inventory) {
+    const item = db.items[inv.itemId];
+    if (item && item.cat === 8 && (kind === 'HP' ? item.hp > 0 : item.mp > 0)) {
+      total += inv.qty;
+    }
+  }
+  return total;
+}
+
+export function usePotion(
+  state: SimulationState,
+  db: GameDatabase,
+  kind: 'HP' | 'MP'
+): boolean {
+  const { hero } = state;
+  if (hero.potionCooldown > 0) return false;
+
+  const potions = hero.inventory
+    .map((inv) => ({ inv, item: db.items[inv.itemId] }))
+    .filter(({ item }) => item && item.cat === 8 && (kind === 'HP' ? item.hp > 0 : item.mp > 0));
+
+  if (potions.length === 0) return false;
+  potions.sort((a, b) => (kind === 'HP' ? a.item.hp - b.item.hp : a.item.mp - b.item.mp));
+  const chosen = potions[0];
+
+  if (!removeInventoryItem(hero, chosen.item.id, 1)) return false;
+
+  if (kind === 'HP') {
+    const heal = Math.max(chosen.item.hp, Math.round(hero.maxHp * 0.4));
+    hero.hp = Math.min(hero.maxHp, hero.hp + heal);
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: hero.x,
+      y: hero.y - 0.7,
+      text: `+${heal} HP`,
+      color: '#34D399',
+      ttl: 1.0,
+      maxTtl: 1.0,
+    });
+    state.effects.push({
+      id: nextUid('fx'),
+      kind: 'HEAL',
+      x: hero.x,
+      y: hero.y,
+      radius: 0.9,
+      ttl: 0.55,
+      maxTtl: 0.55,
+    });
+  } else {
+    const mana = Math.max(chosen.item.mp, Math.round(hero.maxMp * 0.45));
+    hero.mp = Math.min(hero.maxMp, hero.mp + mana);
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: hero.x,
+      y: hero.y - 0.7,
+      text: `+${mana} MP`,
+      color: '#60A5FA',
+      ttl: 1.0,
+      maxTtl: 1.0,
+    });
+  }
+
+  hero.potionCooldown = 2.3;
+  soundFx.potion();
+  return true;
+}
+
+export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase): boolean {
+  const { hero } = state;
+  let traded = false;
+
+  // Sell lower-tier bag equipment
+  for (const inv of [...hero.inventory]) {
+    const item = db.items[inv.itemId];
+    if (!item || item.cat < 1 || item.cat > 6) continue;
+    const slotKey = getSlotKeyForCat(item.cat);
+    if (!slotKey) continue;
+    const equippedId = hero.equipment[slotKey];
+    const eqScore = equippedId != null && db.items[equippedId] ? itemPowerScore(db.items[equippedId]) : 0;
+    if (itemPowerScore(item) <= eqScore) {
+      const sellGold = Math.max(15, Math.round((item.price || 40) * 0.45)) * inv.qty;
+      if (removeInventoryItem(hero, item.id, inv.qty)) {
+        hero.gold += sellGold;
+        traded = true;
+      }
+    }
+  }
+
+  const hpPotions = db.items.filter((it) => it && it.cat === 8 && it.hp > 0 && it.price > 0);
+  const mpPotions = db.items.filter((it) => it && it.cat === 8 && it.mp > 0 && it.price > 0);
+  const hpTarget = hpPotions.find((p) => hero.level >= p.reqLevel) || hpPotions[0];
+  const mpTarget = mpPotions.find((p) => hero.level >= p.reqLevel) || mpPotions[0];
+
+  while (hpTarget && countPotions(hero, db, 'HP') < 7 && hero.gold >= Math.max(30, hpTarget.price)) {
+    hero.gold -= Math.max(30, hpTarget.price);
+    addInventoryItem(hero, hpTarget.id, 1);
+    traded = true;
+  }
+  while (mpTarget && countPotions(hero, db, 'MP') < 5 && hero.gold >= Math.max(30, mpTarget.price)) {
+    hero.gold -= Math.max(30, mpTarget.price);
+    addInventoryItem(hero, mpTarget.id, 1);
+    traded = true;
+  }
+
+  // Buy gear upgrade or rune if affordable
+  const shopPool = db.items
+    .filter(
+      (it) =>
+        it &&
+        ((it.cat >= 1 && it.cat <= 6) || it.cat === 7) &&
+        it.price > 0 &&
+        hero.level >= it.reqLevel &&
+        hero.gold >= it.price + 110
+    )
+    .sort((a, b) => itemPowerScore(b) - itemPowerScore(a));
+
+  for (const item of shopPool) {
+    if (item.cat === 7) {
+      const hasEmpty = hero.runes.some((r) => r === null);
+      if (hasEmpty) {
+        hero.gold -= item.price;
+        addInventoryItem(hero, item.id, 1);
+        equipBestFromInventory(state, db);
+        pushLog(state, 'LOOT', `Куплена руна: ${item.name} (${item.price} зол.)`);
+        traded = true;
+        break;
+      }
+      continue;
+    }
+    const slotKey = getSlotKeyForCat(item.cat);
+    if (!slotKey) continue;
+    const eqId = hero.equipment[slotKey];
+    const eqScore = eqId != null && db.items[eqId] ? itemPowerScore(db.items[eqId]) : 0;
+    if (itemPowerScore(item) > eqScore + 4) {
+      hero.gold -= item.price;
+      addInventoryItem(hero, item.id, 1);
+      equipBestFromInventory(state, db);
+      pushLog(state, 'LOOT', `Куплено снаряжение: ${item.name} (${item.price} зол.)`);
+      traded = true;
+      break;
+    }
+  }
+
+  if (traded) {
+    pushLog(state, 'SYSTEM', 'Торговец: припасы и снаряжение обновлены.');
+    soundFx.loot();
+  }
+  return traded;
+}
+
+function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
+  const map = maps[mapId];
+  if (!map) return [];
+  const result: PortalPoint[] = [];
+  const usedCoords = new Set<string>();
+
+  const claimCoord = (rawX: number, rawY: number): [number, number] => {
+    const [wx, wy] = findNearestWalkable(map, rawX, rawY);
+    const k = `${wx},${wy}`;
+    if (!usedCoords.has(k)) {
+      usedCoords.add(k);
+      return [wx, wy];
+    }
+    for (let r = 1; r <= 5; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const nx = wx + dx;
+          const ny = wy + dy;
+          if (isWalkable(map, nx, ny) && !usedCoords.has(`${nx},${ny}`)) {
+            usedCoords.add(`${nx},${ny}`);
+            return [nx, ny];
+          }
+        }
+      }
+    }
+    return [wx, wy];
+  };
+
+  const groupCounts = new Map<number, number>();
+  for (const p of map.portals) {
+    groupCounts.set(p[0], (groupCounts.get(p[0]) || 0) + 1);
+  }
+
+  const waypointCenter: [number, number] =
+    mapId === 1
+      ? findNearestWalkable(map, 6, 15)
+      : findNearestWalkable(map, Math.floor(map.w * 0.2), Math.floor(map.h * 0.45));
+
+  for (let i = 0; i < map.portals.length; i++) {
+    const [groupIdx, dstMapId, dxHalf, dyHalf] = map.portals[i];
+    if (dstMapId < 1 || dstMapId >= maps.length) continue;
+    const dstMap = maps[dstMapId];
+    const isWaypoint = (groupCounts.get(groupIdx) || 0) > 1;
+
+    let px = Math.floor(map.w / 2);
+    let py = Math.floor(map.h / 2);
+
+    const reciprocal = dstMap.portals.find((rp) => rp[1] === mapId);
+    if (reciprocal && !isWaypoint) {
+      px = Math.floor(reciprocal[2] / 2);
+      py = Math.floor(reciprocal[3] / 2);
+    } else if (isWaypoint) {
+      const offsetAngle = (i * Math.PI) / 3;
+      px = Math.round(waypointCenter[0] + Math.cos(offsetAngle) * 2);
+      py = Math.round(waypointCenter[1] + Math.sin(offsetAngle) * 2);
+    } else if (map.events[groupIdx]) {
+      px = map.events[groupIdx][0];
+      py = map.events[groupIdx][1];
+    } else {
+      const edge = i % 4;
+      if (edge === 0) {
+        px = Math.floor(map.w / 2);
+        py = 2;
+      } else if (edge === 1) {
+        px = Math.floor(map.w / 2);
+        py = map.h - 3;
+      } else if (edge === 2) {
+        px = map.w - 3;
+        py = Math.floor(map.h / 2);
+      } else {
+        px = 2;
+        py = Math.floor(map.h / 2);
+      }
+    }
+
+    const [fx, fy] = claimCoord(px, py);
+    const [dstX, dstY] = findNearestWalkable(dstMap, Math.floor(dxHalf / 2), Math.floor(dyHalf / 2));
+
+    result.push({
+      x: fx,
+      y: fy,
+      dstMap: dstMapId,
+      dstMapName: dstMap.name,
+      dstX,
+      dstY,
+      isWaypoint,
+    });
+  }
+
+  return result;
+}
+
+function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
+  const scale = def.isBoss ? 1.0 : 1 + Math.max(0, mapTier - 1) * 0.03;
+  const maxHp = Math.max(45, Math.round(def.hp * scale));
+  return {
+    uid: nextUid('mob'),
+    defId: def.id,
+    name: def.name,
+    actorId: def.actorId || 47,
+    isBoss: def.isBoss,
+    x,
+    y,
+    spawnX: x,
+    spawnY: y,
+    dir: 2, // Default face down
+    hp: maxHp,
+    maxHp,
+    atk: Math.max(8, Math.round(def.atk * scale)),
+    def: Math.max(2, Math.round(def.def * scale)),
+    xp: Math.max(9, Math.round(def.xp * scale)),
+    gold: Math.max(6, Math.round(def.gold * scale)),
+    aggro: false,
+    attackCooldown: 0.4 + Math.random() * 0.5,
+    stunTimer: 0,
+    slowTimer: 0,
+    hurtTimer: 0,
+    wanderTimer: 1 + Math.random() * 2,
+    animPhase: Math.random() * 10,
+  };
+}
+
+function selectMonstersForMap(mapId: number, db: GameDatabase): MonsterDef[] {
+  const direct = db.monsters.filter((m) => m.mapHint === mapId);
+  if (direct.length > 0) return direct;
+
+  const nonBoss = db.monsters.filter((m) => !m.isBoss);
+  const ratio = Math.min(0.95, Math.max(0, (mapId - 1) / 45));
+  const centerIdx = Math.floor(ratio * Math.max(1, nonBoss.length - 4));
+  const pool = nonBoss.slice(Math.max(0, centerIdx), Math.min(nonBoss.length, centerIdx + 4));
+
+  if (mapId >= 6 && (mapId % 4 === 0 || mapId === 44)) {
+    const bosses = db.monsters.filter((m) => m.isBoss);
+    if (bosses.length > 0) {
+      const bIdx = Math.min(bosses.length - 1, Math.floor((mapId / 45) * bosses.length));
+      pool.push(bosses[bIdx]);
+    }
+  }
+  return pool.length > 0 ? pool : db.monsters.slice(0, 3);
+}
+
+export function loadMapIntoState(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  mapId: number,
+  spawnX?: number,
+  spawnY?: number
+): void {
+  const safeId = Math.max(1, Math.min(maps.length - 1, mapId));
+  const map = maps[safeId];
+  if (!map) return;
+
+  state.currentMapId = safeId;
+  if (!state.visitedMaps.includes(safeId)) {
+    state.visitedMaps.push(safeId);
+  }
+  state.mapClearTimeSec = 0;
+
+  const defaultX = Math.floor(map.w / 2);
+  const defaultY = Math.floor(map.h / 2);
+  const [hx, hy] = findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
+  state.hero.x = hx;
+  state.hero.y = hy;
+  state.hero.dir = 2;
+  state.hero.animState = 'IDLE';
+
+  const reachMask = computeReachableMask(map, hx, hy);
+
+  state.portals = resolvePortalsForMap(maps, safeId).map((p) => {
+    const [rx, ry] = findNearestReachable(map, reachMask, p.x, p.y);
+    return { ...p, x: rx, y: ry };
+  });
+
+  const npcs: NpcEntity[] = [];
+  const isHub = [1, 3, 6, 10, 16, 20, 30].includes(safeId);
+  if (isHub) {
+    const [qx, qy] = findNearestReachable(map, reachMask, Math.max(3, hx - 3), Math.max(3, hy - 1));
+    npcs.push({
+      uid: nextUid('npc'),
+      name: safeId === 1 ? 'Старейшина Вита' : 'Страж Ордена',
+      role: 'QUEST',
+      x: qx,
+      y: qy,
+      actorId: 1,
+      talked: false,
+    });
+    const [mx, my] = findNearestReachable(map, reachMask, Math.min(map.w - 4, hx + 4), Math.max(3, hy - 2));
+    npcs.push({
+      uid: nextUid('npc'),
+      name: 'Торговец припасами',
+      role: 'MERCHANT',
+      x: mx,
+      y: my,
+      actorId: 2,
+      talked: false,
+    });
+  }
+  state.npcs = npcs;
+
+  // Enemies
+  const pool = selectMonstersForMap(safeId, db);
+  const regularDefs = pool.filter((m) => !m.isBoss);
+  const bossDefs = pool.filter((m) => m.isBoss);
+  const enemies: EnemyEntity[] = [];
+
+  const candidatePoints: [number, number][] = [];
+  for (const ev of map.events) {
+    if (ev.length >= 2 && isWalkable(map, ev[0], ev[1]) && reachMask[ev[1] * map.w + ev[0]] === 1) {
+      candidatePoints.push([ev[0], ev[1]]);
+    }
+  }
+
+  const targetEnemyCount = safeId === 1 ? 6 : Math.min(16, Math.max(8, Math.floor((map.w * map.h) / 95)));
+  let tries = 0;
+  while (candidatePoints.length < targetEnemyCount && tries < 240) {
+    tries++;
+    const rx = 2 + Math.floor(Math.random() * Math.max(1, map.w - 4));
+    const ry = 2 + Math.floor(Math.random() * Math.max(1, map.h - 4));
+    if (isWalkable(map, rx, ry) && reachMask[ry * map.w + rx] === 1) {
+      candidatePoints.push([rx, ry]);
+    }
+  }
+
+  for (let i = 0; i < Math.min(targetEnemyCount, candidatePoints.length); i++) {
+    const [ex, ey] = candidatePoints[i];
+    if (Math.hypot(ex - hx, ey - hy) < (safeId === 1 ? 7.5 : 4.5)) continue;
+
+    let def: MonsterDef;
+    if (i === candidatePoints.length - 1 && bossDefs.length > 0) {
+      def = bossDefs[0];
+    } else {
+      const src = regularDefs.length > 0 ? regularDefs : pool;
+      def = src[i % src.length];
+    }
+    enemies.push(buildEnemyFromDef(def, ex, ey, safeId));
+  }
+  state.enemies = enemies;
+
+  // Treasure Chests
+  const drops: LootDrop[] = [];
+  const chestCount = safeId === 1 ? 1 : 2;
+  for (let c = 0; c < chestCount; c++) {
+    const ev = map.events[(c * 3 + 2) % Math.max(1, map.events.length)];
+    const [cx, cy] = ev
+      ? findNearestReachable(map, reachMask, ev[0], ev[1])
+      : findNearestReachable(map, reachMask, Math.floor(map.w * 0.7), Math.floor(map.h * 0.7));
+    if (Math.hypot(cx - hx, cy - hy) > 3.5) {
+      const tierPool = db.items.filter(
+        (it) => it && it.cat >= 1 && it.cat <= 8 && it.reqLevel <= state.hero.level + 4
+      );
+      const rewardItem = tierPool.length > 0 ? tierPool[Math.floor(Math.random() * tierPool.length)] : null;
+      drops.push({
+        uid: nextUid('chest'),
+        x: cx,
+        y: cy,
+        itemId: rewardItem ? rewardItem.id : null,
+        gold: 25 + safeId * 14,
+        isChest: true,
+        ttl: 999,
+      });
+    }
+  }
+  state.drops = drops;
+
+  // Harvestable World Resources (Herbs, Quest Relics, Rune Shrines)
+  const resources: ResourceNode[] = [];
+  const activeQuest = db.quests[state.activeQuestIdx];
+  const isQuestMap = activeQuest && activeQuest.targetMap === safeId;
+
+  const nodeDefs: { kind: ResourceNode['kind']; label: string }[] = isQuestMap
+    ? [
+        { kind: 'RELIC', label: 'Квестовый трофей' },
+        { kind: 'HERB', label: 'Целебная трава' },
+        { kind: 'RELIC', label: 'Древний знак' },
+        { kind: 'RUNE_SHRINE', label: 'Алтарный камень' },
+      ]
+    : [
+        { kind: 'HERB', label: 'Целебная трава' },
+        { kind: 'RUNE_SHRINE', label: 'Алтарный камень' },
+      ];
+
+  for (let r = 0; r < nodeDefs.length; r++) {
+    const rx = Math.max(2, Math.min(map.w - 3, Math.round(map.w * (0.22 + ((r * 0.23) % 0.65)))));
+    const ry = Math.max(2, Math.min(map.h - 3, Math.round(map.h * (0.25 + (((r + 1) * 0.27) % 0.6)))));
+    const [nx, ny] = findNearestReachable(map, reachMask, rx, ry);
+    if (Math.hypot(nx - hx, ny - hy) > 2.5) {
+      resources.push({
+        uid: nextUid('res'),
+        kind: nodeDefs[r].kind,
+        label: nodeDefs[r].label,
+        x: nx,
+        y: ny,
+        collected: false,
+      });
+    }
+  }
+  state.resources = resources;
+
+  state.effects = [];
+  state.floatingTexts = [];
+
+  revealFogAroundHero(state, map);
+  pushLog(state, 'SYSTEM', `Вход в локацию: ${map.name}`);
+}
+
+export function revealFogAroundHero(state: SimulationState, map: MapData): void {
+  const set = new Set(state.exploredCells[map.id] || []);
+  const hx = Math.round(state.hero.x);
+  const hy = Math.round(state.hero.y);
+  const radius = 5;
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      if (dx * dx + dy * dy <= radius * radius + 2) {
+        const tx = hx + dx;
+        const ty = hy + dy;
+        if (tx >= 0 && ty >= 0 && tx < map.w && ty < map.h && map.walk[ty]?.[tx] === 1) {
+          set.add(`${tx},${ty}`);
+        }
+      }
+    }
+  }
+  state.exploredCells[map.id] = Array.from(set);
+}
+
+export function createInitialSimulation(maps: MapData[], db: GameDatabase): SimulationState {
+  const starterWeapon = db.items.find((i) => i.cat === 1)?.id ?? null;
+  const starterArmor = db.items.find((i) => i.cat === 3)?.id ?? null;
+  const hpPot = db.items.find((i) => i.cat === 8 && i.hp > 0)?.id;
+  const mpPot = db.items.find((i) => i.cat === 8 && i.mp > 0)?.id;
+
+  const inventory = [];
+  if (hpPot) inventory.push({ uid: nextUid('inv'), itemId: hpPot, qty: 5 });
+  if (mpPot) inventory.push({ uid: nextUid('inv'), itemId: mpPot, qty: 3 });
+
+  const hero: HeroState = {
+    x: 10,
+    y: 12,
+    dir: 2,
+    animState: 'IDLE',
+    animTimer: 0,
+    level: 1,
+    xp: 0,
+    xpNext: 120,
+    hp: 190,
+    maxHp: 190,
+    mp: 95,
+    maxMp: 95,
+    baseStr: 12,
+    baseAgi: 10,
+    atk: 26,
+    def: 12,
+    critChance: 12,
+    lifesteal: 0,
+    gold: 160,
+    kills: 0,
+    deaths: 0,
+    chestsOpened: 0,
+    herbsCollected: 0,
+    questsCompletedCount: 0,
+    skillPoints: 1,
+    skillLevels: db.skills.map((_, idx) => (idx === 0 ? 1 : 0)),
+    skillCooldowns: db.skills.map(() => 0),
+    lightningShieldOn: false,
+    titanPowerTimer: 0,
+    attackCooldown: 0,
+    potionCooldown: 0,
+    hurtTimer: 0,
+    equipment: {
+      weapon: starterWeapon,
+      helm: null,
+      armor: starterArmor,
+      boots: null,
+      belt: null,
+      amulet: null,
+    },
+    runes: [null, null, null, null, null, null],
+    inventory,
+  };
+
+  recomputeHeroStats(hero, db);
+  hero.hp = hero.maxHp;
+  hero.mp = hero.maxMp;
+
+  const state: SimulationState = {
+    phase: 'TITLE_MENU',
+    elapsedSec: 0,
+    speedMultiplier: 1,
+    currentMapId: 1,
+    visitedMaps: [1],
+    exploredCells: {},
+    hero,
+    enemies: [],
+    drops: [],
+    resources: [],
+    npcs: [],
+    portals: [],
+    floatingTexts: [],
+    effects: [],
+    activeQuestIdx: 0,
+    questAccepted: false,
+    questKills: 0,
+    questItemsFound: 0,
+    questItemsNeeded: 2,
+    questTurnInReady: false,
+    completedQuests: [],
+    logs: [],
+    botIntent: {
+      tactic: 'BALANCED',
+      tacticReason: 'Оценка угроз и задач',
+      state: 'IDLE_THINK',
+      thought: 'Прибываю в Марьину рощу, ищу Старейшину Виту...',
+      targetLabel: 'Старейшина Вита',
+      lastKey: 'NONE',
+      pathPreview: [],
+    },
+    mapClearTimeSec: 0,
+    recentDamageTaken: 0,
+  };
+
+  loadMapIntoState(state, maps, db, 1, 14, 15);
+  return state;
+}
+
+function awardXpAndCheckLevel(state: SimulationState, db: GameDatabase, xpGain: number): void {
+  const { hero } = state;
+  hero.xp += xpGain;
+  while (hero.xp >= hero.xpNext) {
+    hero.xp -= hero.xpNext;
+    hero.level += 1;
+    hero.xpNext = Math.round(hero.xpNext * 1.38 + 45);
+    hero.baseStr += 3;
+    hero.baseAgi += 2;
+    hero.skillPoints += 1;
+    recomputeHeroStats(hero, db);
+    hero.hp = hero.maxHp;
+    hero.mp = hero.maxMp;
+
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: hero.x,
+      y: hero.y - 1.0,
+      text: `УРОВЕНЬ ${hero.level}!`,
+      color: '#FBBF24',
+      ttl: 1.6,
+      maxTtl: 1.6,
+    });
+    state.effects.push({
+      id: nextUid('fx'),
+      kind: 'LEVEL_UP',
+      x: hero.x,
+      y: hero.y,
+      radius: 1.8,
+      ttl: 0.9,
+      maxTtl: 0.9,
+    });
+    pushLog(state, 'SYSTEM', `Бурхан достиг ${hero.level} уровня! Получено очко навыков.`);
+    soundFx.levelUp();
+  }
+}
+
+export function completeCurrentQuest(state: SimulationState, db: GameDatabase): void {
+  const activeQuest = db.quests[state.activeQuestIdx];
+  if (!activeQuest || state.completedQuests.includes(activeQuest.id)) return;
+
+  state.completedQuests.push(activeQuest.id);
+  state.hero.questsCompletedCount += 1;
+  state.hero.gold += activeQuest.goldReward;
+  awardXpAndCheckLevel(state, db, activeQuest.xpReward);
+
+  // Bonus quest gear/rune reward
+  const rewardPool = db.items.filter(
+    (it) =>
+      it &&
+      (it.cat === 7 || (it.cat >= 1 && it.cat <= 6)) &&
+      it.reqLevel <= state.hero.level + 2
+  );
+  if (rewardPool.length > 0) {
+    const gift = rewardPool[Math.floor(Math.random() * rewardPool.length)];
+    addInventoryItem(state.hero, gift.id, 1);
+    pushLog(
+      state,
+      'QUEST',
+      `Задание «${activeQuest.name}» сдано! Награда: +${activeQuest.xpReward} XP, +${activeQuest.goldReward} зол., ${gift.name}`
+    );
+  } else {
+    pushLog(
+      state,
+      'QUEST',
+      `Задание «${activeQuest.name}» сдано! (+${activeQuest.xpReward} XP, +${activeQuest.goldReward} зол.)`
+    );
+  }
+
+  state.questTurnInReady = false;
+  state.questKills = 0;
+  state.questItemsFound = 0;
+  if (state.activeQuestIdx + 1 < db.quests.length) {
+    state.activeQuestIdx += 1;
+    state.questAccepted = false;
+    state.questItemsNeeded = 2;
+    const nextQ = db.quests[state.activeQuestIdx];
+    pushLog(state, 'QUEST', `Новое задание: «${nextQ.name}»`);
+  }
+  soundFx.levelUp();
+}
+
+function checkQuestReadyState(state: SimulationState, db: GameDatabase): void {
+  const q = db.quests[state.activeQuestIdx];
+  if (!q || state.completedQuests.includes(q.id)) return;
+  if (state.questKills >= q.killsNeeded && state.questItemsFound >= state.questItemsNeeded) {
+    if (!state.questTurnInReady) {
+      state.questTurnInReady = true;
+      pushLog(state, 'QUEST', `Цели задания «${q.name}» выполнены — возвращаюсь с отчётом.`);
+    }
+  }
+}
+
+function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: EnemyEntity): void {
+  const { hero } = state;
+  hero.kills += 1;
+  hero.gold += enemy.gold;
+  awardXpAndCheckLevel(state, db, enemy.xp);
+
+  state.floatingTexts.push({
+    id: nextUid('ft'),
+    x: enemy.x,
+    y: enemy.y - 0.8,
+    text: `+${enemy.xp} XP · +${enemy.gold}з`,
+    color: '#FDE68A',
+    ttl: 1.2,
+    maxTtl: 1.2,
+  });
+
+  const dropChance = enemy.isBoss ? 0.95 : 0.48;
+  if (Math.random() < dropChance) {
+    const levelCap = hero.level + 3;
+    const candidates = db.items.filter(
+      (it) => it && it.cat >= 1 && it.cat <= 8 && it.reqLevel <= levelCap
+    );
+    if (candidates.length > 0) {
+      const roll = Math.random();
+      const filtered =
+        roll < 0.34
+          ? candidates.filter((it) => it.cat === 8)
+          : roll < 0.62
+          ? candidates.filter((it) => it.cat === 7)
+          : candidates.filter((it) => it.cat >= 1 && it.cat <= 6);
+      const pool = filtered.length > 0 ? filtered : candidates;
+      const item = pool[Math.floor(Math.random() * pool.length)];
+      state.drops.push({
+        uid: nextUid('drop'),
+        x: enemy.x + (Math.random() - 0.5) * 0.4,
+        y: enemy.y + (Math.random() - 0.5) * 0.4,
+        itemId: item.id,
+        gold: 0,
+        isChest: false,
+        ttl: 45,
+      });
+    }
+  }
+
+  const activeQuest = db.quests[state.activeQuestIdx];
+  if (activeQuest && !state.completedQuests.includes(activeQuest.id)) {
+    if (state.currentMapId === activeQuest.targetMap) {
+      state.questKills = Math.min(activeQuest.killsNeeded, state.questKills + 1);
+      checkQuestReadyState(state, db);
+    }
+  }
+}
+
+function damageEnemy(
+  state: SimulationState,
+  db: GameDatabase,
+  enemy: EnemyEntity,
+  rawDamage: number,
+  isSkill = false
+): void {
+  const { hero } = state;
+  const isCrit = Math.random() * 100 < hero.critChance;
+  const variance = 0.88 + Math.random() * 0.24;
+  const mitigated = Math.max(4, rawDamage * variance - enemy.def * 0.42);
+  const dmg = Math.max(3, Math.round(mitigated * (isCrit ? 1.65 : 1)));
+
+  enemy.hp -= dmg;
+  enemy.aggro = true;
+  enemy.hurtTimer = 0.18;
+
+  if (hero.lifesteal > 0) {
+    const leech = Math.max(1, Math.round((dmg * hero.lifesteal) / 100));
+    hero.hp = Math.min(hero.maxHp, hero.hp + leech);
+  }
+
+  state.floatingTexts.push({
+    id: nextUid('ft'),
+    x: enemy.x + (Math.random() - 0.5) * 0.3,
+    y: enemy.y - 0.5,
+    text: isCrit ? `КРИТ ${dmg}!` : `${dmg}`,
+    color: isCrit ? '#F59E0B' : isSkill ? '#38BDF8' : '#F8FAFC',
+    ttl: 0.85,
+    maxTtl: 0.85,
+  });
+
+  if (isCrit) soundFx.crit();
+  else soundFx.slash();
+
+  if (enemy.hp <= 0) {
+    handleEnemyKilled(state, db, enemy);
+  }
+}
+
+export function performHeroMove(
+  state: SimulationState,
+  map: MapData,
+  dx: number,
+  dy: number,
+  dt: number
+): void {
+  const { hero } = state;
+  if (dx === 0 && dy === 0) return;
+
+  hero.dir = dirFromDelta(dx, dy);
+
+  const speed = 4.4;
+  const nx = hero.x + dx * speed * dt;
+  const ny = hero.y + dy * speed * dt;
+
+  if (isWalkable(map, nx, ny)) {
+    hero.x = nx;
+    hero.y = ny;
+    if (hero.animTimer <= 0) hero.animState = 'WALK';
+    revealFogAroundHero(state, map);
+  } else if (dx !== 0 && isWalkable(map, nx, Math.round(hero.y))) {
+    hero.x = nx;
+    hero.y += (Math.round(hero.y) - hero.y) * Math.min(1, dt * 12);
+    if (hero.animTimer <= 0) hero.animState = 'WALK';
+    hero.dir = dx < 0 ? 1 : 3;
+  } else if (dy !== 0 && isWalkable(map, Math.round(hero.x), ny)) {
+    hero.y = ny;
+    hero.x += (Math.round(hero.x) - hero.x) * Math.min(1, dt * 12);
+    if (hero.animTimer <= 0) hero.animState = 'WALK';
+    hero.dir = dy < 0 ? 0 : 2;
+  }
+}
+
+function collectDrop(state: SimulationState, db: GameDatabase, dropIdx: number): void {
+  const drop = state.drops[dropIdx];
+  if (!drop) return;
+  const { hero } = state;
+
+  if (drop.isChest) hero.chestsOpened += 1;
+  if (drop.gold > 0) hero.gold += drop.gold;
+
+  if (drop.itemId != null && db.items[drop.itemId]) {
+    const item = db.items[drop.itemId];
+    addInventoryItem(hero, item.id, 1);
+    pushLog(state, 'LOOT', `${drop.isChest ? 'Сундук' : 'Трофей'}: ${item.name}`);
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: drop.x,
+      y: drop.y - 0.5,
+      text: item.name,
+      color: item.cat === 7 ? '#C084FC' : item.cat === 8 ? '#34D399' : '#FBBF24',
+      ttl: 1.3,
+      maxTtl: 1.3,
+    });
+  } else if (drop.gold > 0) {
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: drop.x,
+      y: drop.y - 0.5,
+      text: `+${drop.gold} зол.`,
+      color: '#FBBF24',
+      ttl: 1.0,
+      maxTtl: 1.0,
+    });
+  }
+
+  soundFx.loot();
+  state.drops.splice(dropIdx, 1);
+}
+
+function harvestResource(state: SimulationState, db: GameDatabase, res: ResourceNode): void {
+  res.collected = true;
+  const { hero } = state;
+  hero.herbsCollected += 1;
+
+  if (res.kind === 'HERB') {
+    const hpPot = db.items.find((it) => it && it.cat === 8 && it.hp > 0);
+    if (hpPot) addInventoryItem(hero, hpPot.id, 1);
+    hero.hp = Math.min(hero.maxHp, hero.hp + 25);
+    pushLog(state, 'LOOT', 'Получена Трава — запас зелий пополнен.');
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: res.x,
+      y: res.y - 0.5,
+      text: 'Получена Трава',
+      color: '#34D399',
+      ttl: 1.3,
+      maxTtl: 1.3,
+    });
+  } else if (res.kind === 'RUNE_SHRINE') {
+    const runes = db.items.filter((it) => it && it.cat === 7 && it.reqLevel <= hero.level + 3);
+    if (runes.length > 0) {
+      const r = runes[Math.floor(Math.random() * runes.length)];
+      addInventoryItem(hero, r.id, 1);
+      pushLog(state, 'LOOT', `Алтарь даровал руну: ${r.name}`);
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: res.x,
+        y: res.y - 0.5,
+        text: r.name,
+        color: '#C084FC',
+        ttl: 1.4,
+        maxTtl: 1.4,
+      });
+    }
+    hero.mp = hero.maxMp;
+  } else {
+    // Quest relic
+    hero.gold += 35;
+    awardXpAndCheckLevel(state, db, 45);
+    pushLog(state, 'QUEST', `Найден предмет задания: ${res.label}`);
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: res.x,
+      y: res.y - 0.5,
+      text: res.label,
+      color: '#FBBF24',
+      ttl: 1.3,
+      maxTtl: 1.3,
+    });
+  }
+
+  const activeQuest = db.quests[state.activeQuestIdx];
+  if (activeQuest && state.currentMapId === activeQuest.targetMap && !state.completedQuests.includes(activeQuest.id)) {
+    state.questItemsFound = Math.min(state.questItemsNeeded, state.questItemsFound + 1);
+    checkQuestReadyState(state, db);
+  }
+  soundFx.loot();
+}
+
+export function applyVirtualKey(
+  state: SimulationState,
+  key: VirtualKey,
+  maps: MapData[],
+  db: GameDatabase,
+  dt: number
+): void {
+  const map = maps[state.currentMapId];
+  if (!map) return;
+  const { hero } = state;
+
+  switch (key) {
+    case 'UP':
+      performHeroMove(state, map, 0, -1, dt);
+      break;
+    case 'DOWN':
+      performHeroMove(state, map, 0, 1, dt);
+      break;
+    case 'LEFT':
+      performHeroMove(state, map, -1, 0, dt);
+      break;
+    case 'RIGHT':
+      performHeroMove(state, map, 1, 0, dt);
+      break;
+    case 'POTION_HP':
+      usePotion(state, db, 'HP');
+      break;
+    case 'POTION_MP':
+      usePotion(state, db, 'MP');
+      break;
+    case 'ATTACK': {
+      if (hero.attackCooldown > 0) break;
+      hero.attackCooldown = 0.42;
+      hero.animState = 'ATTACK';
+      hero.animTimer = 0.34;
+
+      const dirVec: Record<Direction, [number, number]> = {
+        0: [0, -1],
+        1: [-1, 0],
+        2: [0, 1],
+        3: [1, 0],
+      };
+      const [fx, fy] = dirVec[hero.dir];
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'SLASH',
+        x: hero.x + fx * 0.75,
+        y: hero.y + fy * 0.75,
+        radius: 0.9,
+        ttl: 0.22,
+        maxTtl: 0.22,
+      });
+
+      let hitAny = false;
+      for (const enemy of [...state.enemies]) {
+        if (enemy.hp <= 0) continue;
+        if (Math.hypot(enemy.x - hero.x, enemy.y - hero.y) <= 1.75) {
+          hero.dir = dirFromDelta(enemy.x - hero.x, enemy.y - hero.y);
+          damageEnemy(state, db, enemy, hero.atk, false);
+          hitAny = true;
+          break;
+        }
+      }
+      if (!hitAny) soundFx.slash();
+      break;
+    }
+    case 'SKILL_1': {
+      const lvl = hero.skillLevels[0] || 0;
+      const def = db.skills[0];
+      if (lvl <= 0 || !def || hero.skillCooldowns[0] > 0 || hero.mp < def.mpCost) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[0] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'AVALANCHE',
+        x: hero.x,
+        y: hero.y,
+        radius: 2.8,
+        ttl: 0.6,
+        maxTtl: 0.6,
+      });
+      const baseDmg = def.dmg + hero.atk * 1.2 + lvl * 28;
+      for (const e of [...state.enemies]) {
+        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.9) {
+          damageEnemy(state, db, e, baseDmg, true);
+        }
+      }
+      pushLog(state, 'COMBAT', `Применено умение «${def.name}»`);
+      break;
+    }
+    case 'SKILL_3': {
+      const lvl = hero.skillLevels[1] || 0;
+      const def = db.skills[1];
+      if (lvl <= 0 || !def || hero.skillCooldowns[1] > 0 || hero.mp < def.mpCost) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[1] = def.cooldown;
+      hero.titanPowerTimer = 14 + lvl * 2;
+      recomputeHeroStats(hero, db);
+      soundFx.spell();
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'LEVEL_UP',
+        x: hero.x,
+        y: hero.y,
+        radius: 1.3,
+        ttl: 0.6,
+        maxTtl: 0.6,
+      });
+      pushLog(state, 'COMBAT', `Активирована «${def.name}» (+42% АТК)`);
+      break;
+    }
+    case 'SKILL_7': {
+      const lvl = hero.skillLevels[2] || 0;
+      const def = db.skills[2];
+      if (lvl <= 0 || !def || hero.skillCooldowns[2] > 0 || hero.mp < def.mpCost) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[2] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'FIRE_NOVA',
+        x: hero.x,
+        y: hero.y,
+        radius: 2.5,
+        ttl: 0.55,
+        maxTtl: 0.55,
+      });
+      const baseDmg = def.dmg + hero.atk * 0.95 + lvl * 22;
+      for (const e of [...state.enemies]) {
+        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.6) {
+          e.stunTimer = Math.max(e.stunTimer, 2.5 + lvl * 0.3);
+          damageEnemy(state, db, e, baseDmg, true);
+        }
+      }
+      pushLog(state, 'COMBAT', `Применена «${def.name}» (оглушение)`);
+      break;
+    }
+    case 'SKILL_9': {
+      const lvl = hero.skillLevels[3] || 0;
+      const def = db.skills[3];
+      if (lvl <= 0 || !def || hero.skillCooldowns[3] > 0 || hero.mp < def.mpCost) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[3] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+
+      let target: EnemyEntity | null = null;
+      let bestD = 5.2;
+      for (const e of state.enemies) {
+        if (e.hp <= 0) continue;
+        const d = Math.hypot(e.x - hero.x, e.y - hero.y);
+        if (d < bestD) {
+          bestD = d;
+          target = e;
+        }
+      }
+      if (target) {
+        hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
+      }
+      const tx = target ? target.x : hero.x;
+      const ty = target ? target.y : hero.y;
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'ICE_LANCE',
+        x: tx,
+        y: ty,
+        radius: 1.5,
+        ttl: 0.5,
+        maxTtl: 0.5,
+      });
+      if (target) {
+        target.slowTimer = Math.max(target.slowTimer, 3.5);
+        damageEnemy(state, db, target, def.dmg + hero.atk * 1.15 + lvl * 26, true);
+      }
+      pushLog(state, 'COMBAT', `Выпущена «${def.name}»`);
+      break;
+    }
+    case 'SKILL_Q': {
+      const lvl = hero.skillLevels[4] || 0;
+      if (lvl <= 0 || hero.skillCooldowns[4] > 0) break;
+      hero.lightningShieldOn = !hero.lightningShieldOn;
+      hero.skillCooldowns[4] = 3.0;
+      soundFx.spell();
+      pushLog(state, 'COMBAT', hero.lightningShieldOn ? 'Включён «Щит молний»' : 'Отключён «Щит молний»');
+      break;
+    }
+    case 'SKILL_E': {
+      const lvl = hero.skillLevels[5] || 0;
+      const def = db.skills[5];
+      if (lvl <= 0 || !def || hero.skillCooldowns[5] > 0 || hero.mp < def.mpCost) break;
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[5] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'BLIZZARD',
+        x: hero.x,
+        y: hero.y,
+        radius: 3.4,
+        ttl: 0.85,
+        maxTtl: 0.85,
+      });
+      const baseDmg = def.dmg + hero.atk * 1.45 + lvl * 35;
+      for (const e of [...state.enemies]) {
+        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.5) {
+          e.slowTimer = Math.max(e.slowTimer, 4.0);
+          damageEnemy(state, db, e, baseDmg, true);
+        }
+      }
+      pushLog(state, 'COMBAT', `Вызвано «${def.name}»`);
+      break;
+    }
+    case 'INTERACT': {
+      // 1. Chest / Drop
+      for (let i = state.drops.length - 1; i >= 0; i--) {
+        const drop = state.drops[i];
+        if (Math.hypot(drop.x - hero.x, drop.y - hero.y) <= 1.75) {
+          collectDrop(state, db, i);
+          return;
+        }
+      }
+      // 2. Resource Node (Herb / Relic / Shrine)
+      for (const res of state.resources) {
+        if (!res.collected && Math.hypot(res.x - hero.x, res.y - hero.y) <= 1.75) {
+          harvestResource(state, db, res);
+          return;
+        }
+      }
+      // 3. NPC
+      for (const npc of state.npcs) {
+        if (Math.hypot(npc.x - hero.x, npc.y - hero.y) <= 2.2) {
+          hero.dir = dirFromDelta(npc.x - hero.x, npc.y - hero.y);
+          npc.talked = true;
+          if (npc.role === 'MERCHANT') {
+            buyRecommendedSupplies(state, db);
+          } else {
+            hero.hp = hero.maxHp;
+            hero.mp = hero.maxMp;
+            if (state.questTurnInReady) {
+              completeCurrentQuest(state, db);
+            } else {
+              state.questAccepted = true;
+              const q = db.quests[state.activeQuestIdx];
+              pushLog(
+                state,
+                'QUEST',
+                `${npc.name}: «Отправляйся к цели задания «${q?.name || 'Поход'}».»`
+              );
+              soundFx.potion();
+            }
+          }
+          return;
+        }
+      }
+      // 4. Portal
+      for (const portal of state.portals) {
+        if (Math.hypot(portal.x - hero.x, portal.y - hero.y) <= 1.55) {
+          soundFx.portal();
+          loadMapIntoState(state, maps, db, portal.dstMap, portal.dstX, portal.dstY);
+          return;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+export function stepSimulation(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  dt: number,
+  chosenKey: VirtualKey
+): void {
+  if (state.phase !== 'PLAYING') return;
+
+  const map = maps[state.currentMapId];
+  if (!map) return;
+
+  state.elapsedSec += dt;
+  state.mapClearTimeSec += dt;
+  state.recentDamageTaken = Math.max(0, state.recentDamageTaken - dt * 16);
+
+  const { hero } = state;
+
+  hero.attackCooldown = Math.max(0, hero.attackCooldown - dt);
+  hero.potionCooldown = Math.max(0, hero.potionCooldown - dt);
+  hero.hurtTimer = Math.max(0, hero.hurtTimer - dt);
+  if (hero.titanPowerTimer > 0) {
+    const prev = hero.titanPowerTimer;
+    hero.titanPowerTimer = Math.max(0, hero.titanPowerTimer - dt);
+    if (prev > 0 && hero.titanPowerTimer === 0) {
+      recomputeHeroStats(hero, db);
+    }
+  }
+  for (let i = 0; i < hero.skillCooldowns.length; i++) {
+    hero.skillCooldowns[i] = Math.max(0, hero.skillCooldowns[i] - dt);
+  }
+  if (hero.animTimer > 0) {
+    hero.animTimer = Math.max(0, hero.animTimer - dt);
+  } else if (chosenKey !== 'UP' && chosenKey !== 'DOWN' && chosenKey !== 'LEFT' && chosenKey !== 'RIGHT') {
+    hero.animState = 'IDLE';
+  }
+
+  hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
+  hero.mp = Math.min(hero.maxMp, hero.mp + (1.8 + hero.level * 0.25) * dt);
+
+  if (hero.lightningShieldOn && hero.mp >= 4) {
+    const hasAdjacent = state.enemies.some((e) => e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1);
+    if (hasAdjacent && Math.floor((state.elapsedSec - dt) / 1.6) !== Math.floor(state.elapsedSec / 1.6)) {
+      hero.mp = Math.max(0, hero.mp - 4);
+      const shieldDmg = 18 + (hero.skillLevels[4] || 1) * 12 + Math.round(hero.atk * 0.35);
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'LIGHTNING',
+        x: hero.x,
+        y: hero.y,
+        radius: 2.1,
+        ttl: 0.35,
+        maxTtl: 0.35,
+      });
+      for (const e of [...state.enemies]) {
+        if (e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1) {
+          damageEnemy(state, db, e, shieldDmg, true);
+        }
+      }
+      if (hero.mp < 8) hero.lightningShieldOn = false;
+    }
+  }
+
+  if (chosenKey !== 'NONE') {
+    applyVirtualKey(state, chosenKey, maps, db, dt);
+  }
+
+  for (let i = state.drops.length - 1; i >= 0; i--) {
+    const drop = state.drops[i];
+    drop.ttl -= dt;
+    if (drop.ttl <= 0 && !drop.isChest) {
+      state.drops.splice(i, 1);
+      continue;
+    }
+    if (!drop.isChest && Math.hypot(drop.x - hero.x, drop.y - hero.y) <= 0.78) {
+      collectDrop(state, db, i);
+    }
+  }
+
+  for (let i = state.enemies.length - 1; i >= 0; i--) {
+    const e = state.enemies[i];
+    if (e.hp <= 0) {
+      state.enemies.splice(i, 1);
+      continue;
+    }
+
+    e.animPhase += dt * 4;
+    e.hurtTimer = Math.max(0, e.hurtTimer - dt);
+    e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+
+    if (e.stunTimer > 0) {
+      e.stunTimer = Math.max(0, e.stunTimer - dt);
+      continue;
+    }
+
+    const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
+    if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
+
+    const dist = Math.hypot(hero.x - e.x, hero.y - e.y);
+    if (dist < 6.2) e.aggro = true;
+    else if (dist > 11) e.aggro = false;
+
+    if (e.aggro) {
+      if (dist <= 1.3) {
+        e.dir = dirFromDelta(hero.x - e.x, hero.y - e.y);
+        if (e.attackCooldown <= 0) {
+          e.attackCooldown = e.isBoss ? 1.05 : 1.35;
+          const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
+          const dmg = Math.max(2, Math.round(enemyRaw - hero.def * 0.55));
+          hero.hp = Math.max(0, hero.hp - dmg);
+          state.recentDamageTaken += dmg;
+          hero.hurtTimer = 0.22;
+          soundFx.hit();
+          state.floatingTexts.push({
+            id: nextUid('ft'),
+            x: hero.x,
+            y: hero.y - 0.6,
+            text: `-${dmg}`,
+            color: '#F87171',
+            ttl: 0.75,
+            maxTtl: 0.75,
+          });
+          if (hero.hp <= 0) {
+            hero.deaths += 1;
+            pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');
+            hero.hp = hero.maxHp;
+            hero.mp = hero.maxMp;
+            hero.lightningShieldOn = false;
+            state.recentDamageTaken = 0;
+            loadMapIntoState(state, maps, db, 1, 14, 15);
+            return;
+          }
+        }
+      } else {
+        const stepSpeed = (e.isBoss ? 2.55 : 2.35) * slowMult;
+        const vx = (hero.x - e.x) / dist;
+        const vy = (hero.y - e.y) / dist;
+        e.dir = dirFromDelta(vx, vy);
+
+        const nx = e.x + vx * stepSpeed * dt;
+        const ny = e.y + vy * stepSpeed * dt;
+        if (isWalkable(map, nx, ny)) {
+          e.x = nx;
+          e.y = ny;
+        } else if (isWalkable(map, nx, e.y)) {
+          e.x = nx;
+        } else if (isWalkable(map, e.x, ny)) {
+          e.y = ny;
+        }
+      }
+    } else {
+      e.wanderTimer -= dt;
+      if (e.wanderTimer <= 0) {
+        e.wanderTimer = 1.8 + Math.random() * 2.5;
+        e.dir = Math.floor(Math.random() * 4) as Direction;
+      }
+    }
+  }
+
+  for (let i = state.floatingTexts.length - 1; i >= 0; i--) {
+    const ft = state.floatingTexts[i];
+    ft.ttl -= dt;
+    ft.y -= dt * 0.85;
+    if (ft.ttl <= 0) state.floatingTexts.splice(i, 1);
+  }
+  for (let i = state.effects.length - 1; i >= 0; i--) {
+    state.effects[i].ttl -= dt;
+    if (state.effects[i].ttl <= 0) state.effects.splice(i, 1);
+  }
+}
