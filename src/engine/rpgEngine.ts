@@ -130,8 +130,9 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   const rawDef = 6 + hero.level * 1.5 + Math.floor(totalAgi * 0.7) + bonusDef;
   const armoredDef = rawDef * (1 + (passiveArmorLvl * armorPercent) / 100);
 
-  hero.atk = hero.titanPowerTimer > 0 ? Math.round(rawAtk * 1.42) : Math.round(rawAtk);
-  hero.def = hero.titanPowerTimer > 0 ? Math.round(armoredDef * 1.32) : Math.round(armoredDef);
+  const titanAttackMultiplier = 1 + ((db.skills[1]?.dmg ?? 75) / 100);
+  hero.atk = Math.round(rawAtk * (hero.titanPowerTimer > 0 ? titanAttackMultiplier : 1));
+  hero.def = Math.round(armoredDef);
   hero.critChance = Math.min(100, Math.round(8 + totalAgi * 0.45 + passiveBladeLvl * (db.skills[12]?.dmg ?? 5)));
   hero.lifesteal = Math.min(35, lifesteal);
 
@@ -1337,7 +1338,7 @@ export function applyVirtualKey(
       if (lvl <= 0 || !def || hero.skillCooldowns[1] > 0 || hero.mp < def.mpCost) break;
       hero.mp -= def.mpCost;
       hero.skillCooldowns[1] = def.cooldown;
-      hero.titanPowerTimer = 14 + lvl * 2;
+      hero.titanPowerTimer = 18;
       recomputeHeroStats(hero, db);
       soundFx.spell();
       state.effects.push({
@@ -1349,7 +1350,7 @@ export function applyVirtualKey(
         ttl: 0.6,
         maxTtl: 0.6,
       });
-      pushLog(state, 'COMBAT', `Активирована «${def.name}» (+42% АТК)`);
+      pushLog(state, 'COMBAT', `Активирована «${def.name}» (+${db.skills[1]?.dmg ?? 75}% АТК на 18 сек.)`);
       break;
     }
     case 'SKILL_7': {
@@ -1392,33 +1393,65 @@ export function applyVirtualKey(
 
       let target: EnemyEntity | null = null;
       let bestD = 5.2;
-      for (const e of state.enemies) {
-        if (e.hp <= 0) continue;
-        const d = Math.hypot(e.x - hero.x, e.y - hero.y);
-        if (d < bestD) {
-          bestD = d;
-          target = e;
+      for (const enemy of state.enemies) {
+        if (enemy.hp <= 0) continue;
+        const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
+        if (distance < bestD) {
+          bestD = distance;
+          target = enemy;
         }
       }
+
       if (target) {
         hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
       }
-      const tx = target ? target.x : hero.x;
-      const ty = target ? target.y : hero.y;
+      const direction: Record<Direction, [number, number]> = {
+        0: [0, -1],
+        1: [-1, 0],
+        2: [0, 1],
+        3: [1, 0],
+      };
+      const [rayX, rayY] = direction[hero.dir];
+      const rayLength = 5.2;
+      const rayHalfWidth = 0.62;
+      const hitEnemies = target
+        ? state.enemies
+            .map((enemy) => {
+              const dx = enemy.x - hero.x;
+              const dy = enemy.y - hero.y;
+              return {
+                enemy,
+                along: dx * rayX + dy * rayY,
+                across: Math.abs(dx * rayY - dy * rayX),
+              };
+            })
+            .filter(
+              ({ enemy, along, across }) =>
+                enemy.hp > 0 && along > 0 && along <= rayLength && across <= rayHalfWidth
+            )
+            .sort((a, b) => a.along - b.along)
+        : [];
+
       state.effects.push({
         id: nextUid('fx'),
         kind: 'ICE_LANCE',
-        x: tx,
-        y: ty,
+        x: hero.x + rayX * rayLength * 0.5,
+        y: hero.y + rayY * rayLength * 0.5,
         radius: 1.5,
         ttl: 0.5,
         maxTtl: 0.5,
       });
-      if (target) {
-        target.slowTimer = Math.max(target.slowTimer, 3.5);
-        damageEnemy(state, db, target, def.dmg + hero.atk * 1.15 + lvl * 26, true);
+      for (const { enemy } of hitEnemies) {
+        enemy.slowTimer = Math.max(enemy.slowTimer, 3.5);
+        damageEnemy(state, db, enemy, def.dmg + hero.atk * 1.15 + lvl * 26, true);
       }
-      pushLog(state, 'COMBAT', `Выпущена «${def.name}»`);
+      pushLog(
+        state,
+        'COMBAT',
+        hitEnemies.length > 1
+          ? `«${def.name}» пробила ${hitEnemies.length} врагов по линии`
+          : `Выпущена «${def.name}»`
+      );
       break;
     }
     case 'SKILL_Q': {
