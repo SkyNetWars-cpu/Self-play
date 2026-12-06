@@ -461,7 +461,7 @@ export function computeHumanBotAction(
 
     if (goalChanged || mem.cachedPath.length === 0 || targetDrifted || mem.repathTimer <= 0) {
       const kind = goalTag.startsWith('enemy:') ? 'ENEMY'
-        : goalTag.startsWith('npc:') ? 'QUEST_NPC'
+        : goalTag.startsWith('npc:') ? (state.npcs.find(n => `npc:${n.uid}` === goalTag)?.role === 'MERCHANT' ? 'MERCHANT' : 'QUEST_NPC')
         : goalTag.startsWith('drop:') ? 'LOOT'
         : goalTag.startsWith('res:') ? 'RESOURCE'
         : goalTag.startsWith('portal:') ? 'PORTAL'
