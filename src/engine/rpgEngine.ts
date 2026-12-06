@@ -1432,13 +1432,21 @@ export function applyVirtualKey(
           return;
         }
       }
-      // 4. Portal
+      // 4. Portal: when waypoint exits overlap, activate the nearest one,
+      // not whichever portal happens to appear first in the data array.
+      let nearestPortal: PortalPoint | null = null;
+      let nearestPortalDist = 1.55;
       for (const portal of state.portals) {
-        if (Math.hypot(portal.x - hero.x, portal.y - hero.y) <= 1.55) {
-          soundFx.portal();
-          loadMapIntoState(state, maps, db, portal.dstMap, portal.dstX, portal.dstY);
-          return;
+        const distance = Math.hypot(portal.x - hero.x, portal.y - hero.y);
+        if (distance <= nearestPortalDist) {
+          nearestPortal = portal;
+          nearestPortalDist = distance;
         }
+      }
+      if (nearestPortal) {
+        soundFx.portal();
+        loadMapIntoState(state, maps, db, nearestPortal.dstMap, nearestPortal.dstX, nearestPortal.dstY);
+        return;
       }
       break;
     }
