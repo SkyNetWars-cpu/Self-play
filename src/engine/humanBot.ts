@@ -44,6 +44,9 @@ export interface HumanBotMemory {
   reversalCount: number;
   reversalWindowTimer: number;
   unreachableUntil: Map<string, number>;
+  progressGoalTag: string;
+  progressBestDistance: number;
+  noProgressTimer: number;
 }
 
 export function createBotMemory(): HumanBotMemory {
@@ -72,6 +75,9 @@ export function createBotMemory(): HumanBotMemory {
     reversalCount: 0,
     reversalWindowTimer: 0,
     unreachableUntil: new Map<string, number>(),
+    progressGoalTag: '',
+    progressBestDistance: Infinity,
+    noProgressTimer: 0,
   };
 }
 
@@ -382,6 +388,9 @@ export function computeHumanBotAction(
     mem.reversalCount = 0;
     mem.lastMoveKey = 'NONE';
     mem.progressOrigin = [hero.x, hero.y];
+    mem.progressGoalTag = '';
+    mem.progressBestDistance = Infinity;
+    mem.noProgressTimer = 0;
     mem.unreachableUntil.clear();
   }
 
@@ -488,6 +497,48 @@ export function computeHumanBotAction(
     let finalKey = key;
 
     if (isMoveKey(finalKey)) {
+      // Detect circling/oscillation: position can change while distance to the
+      // actual destination does not. The old displacement-only watchdog missed it.
+      if (path.length > 0 && goalTag) {
+        const targetDistance = Math.hypot(
+          mem.cachedGoalPos[0] - hero.x,
+          mem.cachedGoalPos[1] - hero.y
+        );
+        if (mem.progressGoalTag !== goalTag) {
+          mem.progressGoalTag = goalTag;
+          mem.progressBestDistance = targetDistance;
+          mem.noProgressTimer = 0;
+        } else if (targetDistance < mem.progressBestDistance - 0.05) {
+          mem.progressBestDistance = targetDistance;
+          mem.noProgressTimer = 0;
+        } else {
+          mem.noProgressTimer += dt;
+        }
+
+        if (mem.noProgressTimer >= 1.35) {
+          blacklistTag(goalTag, 10);
+          mem.progressGoalTag = '';
+          mem.progressBestDistance = Infinity;
+          mem.noProgressTimer = 0;
+          mem.exploreGoal = null;
+          mem.moveIntentTime = 0;
+          mem.progressOrigin = [hero.x, hero.y];
+          mem.reversalCount = 0;
+          const escape = pickClearEscapeKey(map, hero.x, hero.y);
+          if (escape !== 'NONE') {
+            mem.escapeTimer = 0.24;
+            mem.escapeKey = escape;
+            finalKey = escape;
+          } else {
+            finalKey = 'NONE';
+          }
+        }
+      } else {
+        mem.progressGoalTag = '';
+        mem.progressBestDistance = Infinity;
+        mem.noProgressTimer = 0;
+      }
+
       if (goalTag === mem.lastGoalTag && isOppositeMoveKey(finalKey, mem.lastMoveKey) && mem.reversalWindowTimer > 0) {
         mem.reversalCount += 1;
       } else if (!isOppositeMoveKey(finalKey, mem.lastMoveKey)) {
@@ -524,6 +575,9 @@ export function computeHumanBotAction(
       mem.moveIntentTime = 0;
       mem.reversalCount = 0;
       mem.progressOrigin = [hero.x, hero.y];
+      mem.progressGoalTag = '';
+      mem.progressBestDistance = Infinity;
+      mem.noProgressTimer = 0;
     }
 
     mem.lastState = botState;
