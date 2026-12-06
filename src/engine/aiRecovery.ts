@@ -1,6 +1,6 @@
 import { HumanBotMemory } from './humanBot';
 import { MapData, SimulationState } from '../types/game';
-import { findNearestWalkable, isWalkable } from './pathfinding';
+import { computeReachableMask, findNearestWalkable, isWalkable } from './pathfinding';
 
 interface IdleWatch {
   idleSeconds: number;
@@ -11,6 +11,7 @@ interface IdleWatch {
 }
 
 const idleWatches = new WeakMap<HumanBotMemory, IdleWatch>();
+const companionRouteChecks = new WeakMap<object, number>();
 
 /**
  * Recovers the autonomous hero when its planner repeatedly reports IDLE_THINK.
@@ -102,7 +103,17 @@ export function repairCompanionPosition(
   const invalidTile = !isWalkable(map, ally.x, ally.y);
   const detached = Math.hypot(ally.x - state.hero.x, ally.y - state.hero.y) > 12;
 
-  if (!mapChanged && !invalidTile && !detached) return;
+  let disconnected = false;
+  const lastCheck = companionRouteChecks.get(companion) ?? -Infinity;
+  if (!mapChanged && !invalidTile && !detached && state.elapsedSec - lastCheck >= 1.25) {
+    companionRouteChecks.set(companion, state.elapsedSec);
+    const reachable = computeReachableMask(map, state.hero.x, state.hero.y);
+    const ax = Math.round(ally.x);
+    const ay = Math.round(ally.y);
+    disconnected = reachable[ay * map.w + ax] !== 1;
+  }
+
+  if (!mapChanged && !invalidTile && !detached && !disconnected) return;
 
   const [x, y] = findNearestWalkable(map, state.hero.x - 1, state.hero.y);
   ally.x = x;
