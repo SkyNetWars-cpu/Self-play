@@ -71,20 +71,28 @@ export function itemPowerScore(item: ItemDef): number {
 
 export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
   const passiveArmorLvl = hero.skillLevels[6] || 0;
-  const passivePotLvl = hero.skillLevels[7] || 0;
+  const passivePotentialLvl = hero.skillLevels[7] || 0;
   const passivePowerLvl = hero.skillLevels[8] || 0;
   const passiveAgiLvl = hero.skillLevels[9] || 0;
   const passiveMindLvl = hero.skillLevels[10] || 0;
   const passiveBloodLvl = hero.skillLevels[11] || 0;
   const passiveBladeLvl = hero.skillLevels[12] || 0;
 
-  let bonusHp = passivePotLvl * 26;
-  let bonusMp = passiveMindLvl * 18;
-  let bonusStr = passivePowerLvl * 3;
-  let bonusAgi = passiveAgiLvl * 3;
-  let bonusAtk = passiveBladeLvl * 5;
-  let bonusDef = passiveArmorLvl * 4;
-  let lifesteal = passiveBloodLvl * 2;
+  // Passive skill values come from the original skill database descriptions.
+  // Intelligence is represented by maximum mana (3 MP per INT point).
+  const potentialStat = db.skills[7]?.dmg ?? 2;
+  const powerStat = db.skills[8]?.dmg ?? 6;
+  const agilityStat = db.skills[9]?.dmg ?? 6;
+  const intelligenceStat = db.skills[10]?.dmg ?? 6;
+  const armorPercent = db.skills[6]?.dmg ?? 20;
+
+  let bonusHp = 0;
+  let bonusMp = (passivePotentialLvl * potentialStat + passiveMindLvl * intelligenceStat) * 3;
+  let bonusStr = passivePotentialLvl * potentialStat + passivePowerLvl * powerStat;
+  let bonusAgi = passivePotentialLvl * potentialStat + passiveAgiLvl * agilityStat;
+  let bonusAtk = 0;
+  let bonusDef = 0;
+  let lifesteal = 0;
 
   const equippedIds = [
     hero.equipment.weapon,
@@ -120,10 +128,11 @@ export function recomputeHeroStats(hero: HeroState, db: GameDatabase): void {
 
   const rawAtk = 15 + hero.level * 3 + Math.floor(totalStr * 1.6) + Math.floor(totalAgi * 0.6) + bonusAtk;
   const rawDef = 6 + hero.level * 1.5 + Math.floor(totalAgi * 0.7) + bonusDef;
+  const armoredDef = rawDef * (1 + (passiveArmorLvl * armorPercent) / 100);
 
   hero.atk = hero.titanPowerTimer > 0 ? Math.round(rawAtk * 1.42) : Math.round(rawAtk);
-  hero.def = hero.titanPowerTimer > 0 ? Math.round(rawDef * 1.32) : Math.round(rawDef);
-  hero.critChance = Math.min(38, Math.round(8 + totalAgi * 0.45));
+  hero.def = hero.titanPowerTimer > 0 ? Math.round(armoredDef * 1.32) : Math.round(armoredDef);
+  hero.critChance = Math.min(100, Math.round(8 + totalAgi * 0.45 + passiveBladeLvl * (db.skills[12]?.dmg ?? 5)));
   hero.lifesteal = Math.min(35, lifesteal);
 
   if (hero.maxHp > prevMaxHp) {
@@ -299,7 +308,18 @@ export function usePotion(
     .filter(({ item }) => item && item.cat === 8 && (kind === 'HP' ? item.hp > 0 : item.mp > 0));
 
   if (potions.length === 0) return false;
-  potions.sort((a, b) => (kind === 'HP' ? a.item.hp - b.item.hp : a.item.mp - b.item.mp));
+  const missing = kind === 'HP' ? hero.maxHp - hero.hp : hero.maxMp - hero.mp;
+  const minimumRestore = kind === 'HP' ? hero.maxHp * 0.4 : hero.maxMp * 0.45;
+  const restoreAmount = (item: ItemDef) =>
+    Math.max(kind === 'HP' ? item.hp : item.mp, minimumRestore);
+  potions.sort((a, b) => {
+    const restoreA = restoreAmount(a.item);
+    const restoreB = restoreAmount(b.item);
+    const coversA = restoreA >= missing;
+    const coversB = restoreB >= missing;
+    if (coversA !== coversB) return coversA ? -1 : 1;
+    return coversA ? restoreA - restoreB : restoreB - restoreA;
+  });
   const chosen = potions[0];
 
   if (!removeInventoryItem(hero, chosen.item.id, 1)) return false;
@@ -367,8 +387,19 @@ export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase)
 
   const hpPotions = db.items.filter((it) => it && it.cat === 8 && it.hp > 0 && it.price > 0);
   const mpPotions = db.items.filter((it) => it && it.cat === 8 && it.mp > 0 && it.price > 0);
-  const hpTarget = hpPotions.find((p) => hero.level >= p.reqLevel) || hpPotions[0];
-  const mpTarget = mpPotions.find((p) => hero.level >= p.reqLevel) || mpPotions[0];
+  const chooseCostEffectivePotion = (potions: ItemDef[], kind: 'HP' | 'MP'): ItemDef | undefined =>
+    [...potions]
+      .filter((p) => hero.level >= p.reqLevel)
+      .sort((a, b) => {
+        const valueA = kind === 'HP' ? a.hp : a.mp;
+        const valueB = kind === 'HP' ? b.hp : b.mp;
+        const efficiencyA = valueA / Math.max(1, a.price);
+        const efficiencyB = valueB / Math.max(1, b.price);
+        return efficiencyB - efficiencyA || valueB - valueA;
+      })[0] || potions[0];
+
+  const hpTarget = chooseCostEffectivePotion(hpPotions, 'HP');
+  const mpTarget = chooseCostEffectivePotion(mpPotions, 'MP');
 
   while (hpTarget && countPotions(hero, db, 'HP') < 7 && hero.gold >= Math.max(30, hpTarget.price)) {
     hero.gold -= Math.max(30, hpTarget.price);
@@ -1530,7 +1561,8 @@ export function stepSimulation(
   }
 
   hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
-  hero.mp = Math.min(hero.maxMp, hero.mp + (1.8 + hero.level * 0.25) * dt);
+  const manaRegen = 1.8 + hero.level * 0.25 + (hero.skillLevels[11] || 0) * (db.skills[11]?.dmg ?? 2);
+  hero.mp = Math.min(hero.maxMp, hero.mp + manaRegen * dt);
 
   if (hero.lightningShieldOn && hero.mp >= 4) {
     const hasAdjacent = state.enemies.some((e) => e.hp > 0 && Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.1);
