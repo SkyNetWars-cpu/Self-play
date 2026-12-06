@@ -3,7 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, stepSimulation } from './engine/rpgEngine';
+import { createInitialSimulation, loadMapIntoState, stepSimulation } from './engine/rpgEngine';
 import {
   AtlasData,
   GameDatabase,
@@ -222,6 +222,16 @@ export default function App() {
     setRenderTick((t) => t + 1);
   }, []);
 
+  const handleTeleportToFirstLocation = useCallback(() => {
+    const sim = simRef.current;
+    if (!sim || !assets) return;
+    loadMapIntoState(sim, assets.maps, assets.db, 1);
+    botMemRef.current = createBotMemory();
+    setOpenWindow('NONE');
+    setRenderTick((t) => t + 1);
+    writeSavedGame(sim, botMemRef.current);
+  }, [assets]);
+
   const handleSetSpeed = useCallback((speed: 1 | 2 | 8 | 20 | 100) => {
     if (!simRef.current) return;
     simRef.current.speedMultiplier = speed;
@@ -323,6 +333,17 @@ export default function App() {
           onRestart={handleRestart}
           muted={muted}
         />
+      )}
+
+      {sim.currentMapId !== 1 && sim.phase !== 'TITLE_MENU' && (
+        <button
+          type="button"
+          onClick={handleTeleportToFirstLocation}
+          className="fixed z-40 right-4 bottom-4 sm:right-6 sm:bottom-6 px-4 py-3 text-sm font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 border border-amber-200/70 rounded-md shadow-xl"
+          title="Мгновенно переместить героя на первую локацию"
+        >
+          На 1-ю локацию
+        </button>
       )}
 
       {/* Pause Overlay */}
