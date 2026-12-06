@@ -222,7 +222,7 @@ export default function App() {
     setRenderTick((t) => t + 1);
   }, []);
 
-  const handleSetSpeed = useCallback((speed: 1 | 2 | 4) => {
+  const handleSetSpeed = useCallback((speed: 1 | 2 | 8 | 20 | 100) => {
     if (!simRef.current) return;
     simRef.current.speedMultiplier = speed;
     setRenderTick((t) => t + 1);
