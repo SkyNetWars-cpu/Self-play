@@ -115,6 +115,9 @@ export default function App() {
         if (saved) {
           Object.assign(initial, saved.simulation);
           initial.phase = saved.simulation.phase === 'TITLE_MENU' ? 'PLAYING' : saved.simulation.phase;
+          // Preserve progress and append slots for newly added skills.
+          initial.hero.skillLevels = db.skills.map((_, idx) => initial.hero.skillLevels?.[idx] || 0);
+          initial.hero.skillCooldowns = db.skills.map((_, idx) => initial.hero.skillCooldowns?.[idx] || 0);
           botMemRef.current = {
             ...createBotMemory(),
             ...saved.botMemory,
@@ -245,16 +248,6 @@ export default function App() {
     setRenderTick((t) => t + 1);
   }, []);
 
-  const handleTeleportToFirstLocation = useCallback(() => {
-    const sim = simRef.current;
-    if (!sim || !assets) return;
-    loadMapIntoState(sim, assets.maps, assets.db, 1);
-    botMemRef.current = createBotMemory();
-    setOpenWindow('NONE');
-    setRenderTick((t) => t + 1);
-    writeSavedGame(sim, botMemRef.current);
-  }, [assets]);
-
   const handleSetSpeed = useCallback((speed: 1 | 2 | 8 | 20 | 100) => {
     if (!simRef.current) return;
     simRef.current.speedMultiplier = speed;
@@ -354,7 +347,6 @@ export default function App() {
           onSetSpeed={handleSetSpeed}
           onToggleMute={handleToggleMute}
           onRestart={handleRestart}
-          onTeleportToFirstLocation={handleTeleportToFirstLocation}
           muted={muted}
         />
       )}
