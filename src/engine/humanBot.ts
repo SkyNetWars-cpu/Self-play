@@ -917,9 +917,11 @@ export function computeHumanBotAction(
     mem.exploreGoal = null;
   }
 
-  // Fallback: move through any available portal if map has nothing left to explore
-  if (validPortals.length > 0 && mem.portalLockTimer <= 0) {
-    const fallbackPortal = [...validPortals].sort((a, b) =>
+  // Fallback: use only portals leading to maps the bot has not visited.
+  // Never turn around through the entry portal just because exploration ran out.
+  const fallbackPortals = validPortals.filter((p) => !state.visitedMaps.includes(p.dstMap));
+  if (fallbackPortals.length > 0 && mem.portalLockTimer <= 0) {
+    const fallbackPortal = [...fallbackPortals].sort((a, b) =>
       Math.hypot(a.x - hero.x, a.y - hero.y) -
       Math.hypot(b.x - hero.x, b.y - hero.y)
     )[0];
