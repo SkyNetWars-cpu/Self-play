@@ -146,6 +146,18 @@ function findNearestUnexploredCell(
       }
     }
   }
+  // A fully revealed map is not a reason for the autonomous player to stop.
+  // Patrol the farthest reachable tile, then choose another after arrival.
+  if (!best) {
+    let farthest = 4.5;
+    for (let y = 1; y < map.h - 1; y++) {
+      for (let x = 1; x < map.w - 1; x++) {
+        if (reachable[y * map.w + x] !== 1) continue;
+        const dist = Math.hypot(x - hx, y - hy);
+        if (dist > farthest) { farthest = dist; best = [x, y]; }
+      }
+    }
+  }
   return best;
 }
 
