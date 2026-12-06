@@ -3,7 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, stepSimulation } from './engine/rpgEngine';
+import { createInitialSimulation, stepSimulation, updateCompanionAI } from './engine/rpgEngine';
 import {
   AtlasData,
   GameDatabase,
@@ -175,6 +175,7 @@ export default function App() {
         while (remaining > 0.0001) {
           const dt = Math.min(subStep, remaining);
           remaining -= dt;
+          updateCompanionAI(sim, assets.maps, assets.db, dt);
           const chosenKey = computeHumanBotAction(
             sim,
             assets.maps,
