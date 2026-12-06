@@ -8,7 +8,8 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { computeReachableMask, findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
+import { computeReachableMask, findNextMapToward, isWalkable } from './pathfinding';
+import { buildRouteNetwork } from './routePlanner';
 import {
   buyRecommendedSupplies,
   completeCurrentQuest,
@@ -459,14 +460,24 @@ export function computeHumanBotAction(
     const targetDrifted = Math.hypot(gx - mem.cachedGoalPos[0], gy - mem.cachedGoalPos[1]) >= 1.4;
 
     if (goalChanged || mem.cachedPath.length === 0 || targetDrifted || mem.repathTimer <= 0) {
-      const res = findPathAStarFull(map, hero.x, hero.y, gx, gy, maxSteps);
-      if (!res.reached) {
+      const kind = goalTag.startsWith('enemy:') ? 'ENEMY'
+        : goalTag.startsWith('npc:') ? 'QUEST_NPC'
+        : goalTag.startsWith('drop:') ? 'LOOT'
+        : goalTag.startsWith('res:') ? 'RESOURCE'
+        : goalTag.startsWith('portal:') ? 'PORTAL'
+        : goalTag === 'kite' || goalTag.startsWith('dodge:') ? 'DANGER'
+        : 'EXPLORE';
+      const route = buildRouteNetwork(map, hero.x, hero.y, [{
+        id: goalTag, kind, x: gx, y: gy,
+        urgency: kind === 'DANGER' ? 24 : 0,
+      }])[0];
+      if (!route) {
         blacklistTag(goalTag, 12);
         return null;
       }
       mem.cachedGoalTag = goalTag;
       mem.cachedGoalPos = [gx, gy];
-      mem.cachedPath = res.path;
+      mem.cachedPath = route.path;
       mem.repathTimer = 0.45;
     }
 
