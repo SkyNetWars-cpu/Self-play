@@ -19,6 +19,7 @@ interface GameHudProps {
   onSetSpeed: (speed: 1 | 2 | 4) => void;
   onToggleMute: () => void;
   onRestart: () => void;
+  onTeleportToFirstLocation: () => void;
   muted: boolean;
 }
 
@@ -48,6 +49,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSetSpeed,
   onToggleMute,
   onRestart,
+  onTeleportToFirstLocation,
   muted,
 }) => {
   const [iconErr, setIconErr] = useState(false);
@@ -142,6 +144,16 @@ export const GameHud: React.FC<GameHudProps> = ({
           <div className="text-[10px] text-slate-300/90 truncate" title={state.botIntent.thought}>
             {currentMap?.name}: {state.botIntent.thought}
           </div>
+          {state.currentMapId !== 1 && (
+            <button
+              type="button"
+              onClick={onTeleportToFirstLocation}
+              className="mt-1 px-1.5 py-0.5 text-[10px] font-medium text-amber-200 bg-[#141C28] border border-[#B48E4A]/35 rounded hover:bg-[#1A2635] hover:text-amber-100 transition-colors"
+              title="Переместить героя на первую локацию"
+            >
+              На 1-ю локацию
+            </button>
+          )}
         </div>
 
         {/* Micro Quest Card placed neatly left of the 96px canvas minimap */}
