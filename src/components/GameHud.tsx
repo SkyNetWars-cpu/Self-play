@@ -191,7 +191,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 : openWindow === 'QUESTS'
                 ? 'Журнал заданий'
                 : openWindow === 'WORLD_MAP'
-                ? `Карта мира (${state.visitedMaps.length} / ${maps.filter((m) => m && m.id >= 1).length})`
+                ? `Карта мира (${state.visitedMaps.length} / ${maps.filter((m) => m && m.id >= 1 && m.walk?.some((row) => row.some((tile) => tile === 1))).length})`
                 : 'Хроника событий'}
             </h2>
             <button
