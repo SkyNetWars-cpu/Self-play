@@ -278,7 +278,7 @@ export interface GameDatabase {
 export interface SimulationState {
   phase: GamePhase;
   elapsedSec: number;
-  speedMultiplier: 1 | 2 | 4;
+  speedMultiplier: 1 | 2 | 8 | 20 | 100;
   currentMapId: number;
   visitedMaps: number[];
   exploredCells: Record<number, string[]>;
