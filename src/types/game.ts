@@ -70,6 +70,8 @@ export interface MonsterDef {
   gold: number;
   isBoss: boolean;
   mapHint: number;
+  /** Рассчитывается normalizeDatabase. */
+  level?: number;
   actorId: number;
   drops: number[];
 }

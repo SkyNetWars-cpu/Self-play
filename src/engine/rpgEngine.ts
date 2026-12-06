@@ -116,7 +116,68 @@ export function normalizeDatabase(db: GameDatabase): GameDatabase {
       it.reqLevel = n <= 1 ? lo : Math.round(lo + (hi - lo) * Math.pow(rank / (n - 1), 1.8));
     });
   }
+  normalizeMonsters(db);
   return db;
+}
+
+/** Ожидаемая атака героя соответствующего уровня (по замерам headless-симуляции). */
+function expectedHeroAtk(level: number): number {
+  return 12 * level + 30;
+}
+function expectedHeroHp(level: number): number {
+  return 55 * level + 170;
+}
+function expectedHeroDef(level: number): number {
+  return 18 * level + 6;
+}
+
+/**
+ * Исходные характеристики монстров рассчитаны под другую систему предметов
+ * (атака до 1000+, HP в тысячи) и не бьются с нашей экономикой героя.
+ * Присваиваем каждому монстру уровень по рангу и считаем его статы от силы героя этого уровня:
+ * обычный моб держит ~3-4 удара и снимает ~6% HP за попадание, босс — ~35 ударов и ~13% HP.
+ */
+function normalizeMonsters(db: GameDatabase): void {
+  const normals = db.monsters
+    .filter((m) => m && !m.isBoss && m.mapHint >= 1)
+    .sort((a, b) => a.hp - b.hp || a.id - b.id);
+  const levelOf = new Map<number, number>();
+  normals.forEach((m, i) => {
+    levelOf.set(m.id, normals.length <= 1 ? 1 : 1 + Math.round((44 * i) / (normals.length - 1)));
+  });
+  for (const m of db.monsters) {
+    if (!m || levelOf.has(m.id) || m.mapHint < 1) continue;
+    const sameMap = normals.filter((n) => n.mapHint === m.mapHint);
+    let lvl: number;
+    if (sameMap.length > 0) {
+      lvl = sameMap.reduce((acc, n) => acc + (levelOf.get(n.id) || 1), 0) / sameMap.length + 3;
+    } else {
+      lvl = 1 + (44 * Math.min(m.mapHint, 44)) / 44;
+    }
+    levelOf.set(m.id, Math.max(1, Math.min(46, Math.round(lvl))));
+  }
+
+  for (const m of db.monsters) {
+    const lvl = levelOf.get(m.id);
+    if (!m || lvl == null) continue;
+    const heroAtk = expectedHeroAtk(lvl);
+    const heroHp = expectedHeroHp(lvl);
+    const heroDef = expectedHeroDef(lvl);
+    const mobDef = Math.round(2 + lvl * 3);
+    const hitsToKill = m.isBoss ? 35 : 3.4;
+    const hpShare = m.isBoss ? 0.13 : 0.06;
+    const wanted = heroHp * hpShare; // желаемый урон по герою ПОСЛЕ защиты
+    // Обращаем mitigatedDamage: r^2 / (r + 0.7*def) = wanted
+    const k = 0.7 * heroDef;
+    const rawAtk = (wanted + Math.sqrt(wanted * wanted + 4 * wanted * k)) / 2;
+    const mitig = (heroAtk * heroAtk) / (heroAtk + 0.7 * mobDef);
+    m.level = lvl;
+    m.def = mobDef;
+    m.hp = Math.round(mitig * hitsToKill);
+    m.atk = Math.round(rawAtk);
+    m.xp = Math.round(Math.max(12, xpForNextLevel(lvl) / (14 + lvl * 0.3)) * (m.isBoss ? 6 : 1));
+    m.gold = Math.round((6 + lvl * 4) * (m.isBoss ? 5 : 1));
+  }
 }
 
 /** Прирост маны в секунду: базовая регенерация + пассив «Кровь мага». */
@@ -583,8 +644,9 @@ function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
 }
 
 function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
-  const scale = def.isBoss ? 1.0 : 1 + Math.max(0, mapTier - 1) * 0.03;
-  const maxHp = Math.max(60, Math.round(def.hp * scale * (def.isBoss ? 1.0 : 1.9)));
+  void mapTier;
+  const scale = 1;
+  const maxHp = Math.max(30, Math.round(def.hp * scale));
   return {
     uid: nextUid('mob'),
     defId: def.id,
@@ -598,10 +660,10 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     dir: 2, // Default face down
     hp: maxHp,
     maxHp,
-    atk: Math.max(10, Math.round(def.atk * scale * (def.isBoss ? 1.0 : 1.5))),
+    atk: Math.max(4, Math.round(def.atk * scale)),
     def: Math.max(2, Math.round(def.def * scale)),
-    xp: Math.max(15, Math.round(def.xp * scale * 3)),
-    gold: Math.max(6, Math.round(def.gold * scale)),
+    xp: Math.max(5, Math.round(def.xp * scale)),
+    gold: Math.max(3, Math.round(def.gold * scale)),
     aggro: false,
     attackCooldown: 0.4 + Math.random() * 0.5,
     stunTimer: 0,
