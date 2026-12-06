@@ -844,39 +844,49 @@ export function computeHumanBotAction(
     }
   }
 
-  // 10. PORTAL TRAVEL TOWARD QUEST MAP OR UNVISITED MAPS
-  const questMapObjectivesIncomplete = Boolean(
-    activeQuest &&
-    activeQuest.targetMap === state.currentMapId &&
-    (state.questKills < activeQuest.killsNeeded || state.questItemsFound < state.questItemsNeeded)
+  // 10. SEQUENTIAL WORLD TOUR
+  // Visit every playable map in ascending map-id order. If the next map is
+  // not directly connected, use the shortest portal route through visited maps.
+  const playableUnvisitedMaps = maps
+    .filter((candidate) =>
+      candidate &&
+      candidate.id >= 1 &&
+      candidate.walk?.some((row) => row.some((tile) => tile === 1)) &&
+      !state.visitedMaps.includes(candidate.id)
+    )
+    .sort((a, b) => a.id - b.id);
+  const nextUnvisitedMap = playableUnvisitedMaps.find(
+    (candidate) => findNextMapToward(maps, state.currentMapId, candidate.id) !== null
   );
   const validPortals = state.portals.filter((p) => !isBlacklisted(`portal:${p.dstMap}`));
   let targetPortal: PortalPoint | null = null;
+
+  // A completed quest is still reported to the hub before the tour continues.
   if (state.questTurnInReady && !questNpc && mem.portalLockTimer <= 0) {
     const hopHome = findNextMapToward(maps, state.currentMapId, 1);
-    if (hopHome != null) {
+    if (hopHome !== null) {
       targetPortal = validPortals.find((p) => p.dstMap === hopHome) || null;
     }
-  } else if (activeQuest && activeQuest.targetMap !== state.currentMapId && mem.portalLockTimer <= 0) {
-    const nextHop = findNextMapToward(maps, state.currentMapId, activeQuest.targetMap);
-    if (nextHop != null) {
+  } else if (
+    nextUnvisitedMap &&
+    aliveEnemies.length === 0 &&
+    state.mapClearTimeSec > 4.0 &&
+    mem.portalLockTimer <= 0
+  ) {
+    const nextHop = findNextMapToward(maps, state.currentMapId, nextUnvisitedMap.id);
+    if (nextHop !== null) {
       targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
-    // If quest target is disconnected from the portal graph, continue exploring
-    // reachable unvisited maps instead of remaining trapped on the current map.
-    if (!targetPortal && aliveEnemies.length === 0 && state.mapClearTimeSec > 4.0) {
-      targetPortal = validPortals
-        .filter((p) => !state.visitedMaps.includes(p.dstMap))
-        .sort((a, b) =>
-          Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y)
-        )[0] || null;
+  } else if (
+    !nextUnvisitedMap &&
+    activeQuest &&
+    activeQuest.targetMap !== state.currentMapId &&
+    mem.portalLockTimer <= 0
+  ) {
+    const nextHop = findNextMapToward(maps, state.currentMapId, activeQuest.targetMap);
+    if (nextHop !== null) {
+      targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
-  } else if (!activeQuest && !questMapObjectivesIncomplete && aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
-    targetPortal = validPortals
-      .filter((p) => !state.visitedMaps.includes(p.dstMap))
-      .sort((a, b) =>
-        Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y)
-      )[0] || null;
   }
 
   if (targetPortal) {
@@ -928,28 +938,6 @@ export function computeHumanBotAction(
       );
     }
     mem.exploreGoal = null;
-  }
-
-  // Fallback: use only portals leading to maps the bot has not visited.
-  // Never turn around through the entry portal just because exploration ran out.
-  const fallbackPortals = activeQuest
-    ? []
-    : validPortals.filter((p) => !state.visitedMaps.includes(p.dstMap));
-  if (fallbackPortals.length > 0 && mem.portalLockTimer <= 0) {
-    const fallbackPortal = [...fallbackPortals].sort((a, b) =>
-      Math.hypot(a.x - hero.x, a.y - hero.y) -
-      Math.hypot(b.x - hero.x, b.y - hero.y)
-    )[0];
-    const tag = `portal:${fallbackPortal.dstMap}`;
-    const dPortal = Math.hypot(fallbackPortal.x - hero.x, fallbackPortal.y - hero.y);
-    if (dPortal <= 0.7) {
-      mem.portalLockTimer = 2.5;
-      return commitAction('TRAVEL_PORTAL', `Перехожу -> ${fallbackPortal.dstMapName}`, fallbackPortal.dstMapName, 'INTERACT');
-    }
-    const step = followGoal(tag, fallbackPortal.x, fallbackPortal.y, 1500);
-    if (step) {
-      return commitAction('TRAVEL_PORTAL', `Иду к порталу -> ${fallbackPortal.dstMapName}`, fallbackPortal.dstMapName, step.key, step.path, tag);
-    }
   }
 
   const wanderKey = pickClearEscapeKey(map, hero.x, hero.y);
