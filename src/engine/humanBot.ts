@@ -862,15 +862,20 @@ export function computeHumanBotAction(
     if (nextHop != null) {
       targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
     }
+    // If quest target is disconnected from the portal graph, continue exploring
+    // reachable unvisited maps instead of remaining trapped on the current map.
+    if (!targetPortal && aliveEnemies.length === 0 && state.mapClearTimeSec > 4.0) {
+      targetPortal = validPortals
+        .filter((p) => !state.visitedMaps.includes(p.dstMap))
+        .sort((a, b) =>
+          Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y)
+        )[0] || null;
+    }
   } else if (!activeQuest && !questMapObjectivesIncomplete && aliveEnemies.length === 0 && validPortals.length > 0 && mem.portalLockTimer <= 0 && state.mapClearTimeSec > 4.0) {
-    // Free exploration is allowed only when there is no active quest.
-    // While a quest is active, the bot must follow its route and never pick
-    // an unrelated unvisited map as a fallback destination.
     targetPortal = validPortals
       .filter((p) => !state.visitedMaps.includes(p.dstMap))
       .sort((a, b) =>
-        Math.hypot(a.x - hero.x, a.y - hero.y) -
-        Math.hypot(b.x - hero.x, b.y - hero.y)
+        Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y)
       )[0] || null;
   }
 
