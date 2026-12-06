@@ -1559,11 +1559,12 @@ export function applyVirtualKey(
       state.effects.push({
         id: nextUid('fx'),
         kind: 'SLASH',
-        x: hero.x + fx * 0.75,
-        y: hero.y + fy * 0.75,
+        x: hero.x,
+        y: hero.y - 0.1,
         radius: 0.9,
-        ttl: 0.22,
-        maxTtl: 0.22,
+        ttl: 0.24,
+        maxTtl: 0.24,
+        angle: Math.atan2(fy, fx),
       });
 
       if (target) {

@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getGroundDetailPattern, getHdSpriteCanvas, HD_SCALE } from '../engine/hdTextures';
-import { AtlasData, Direction, MapData, SimulationState } from '../types/game';
+import { drawEffect, drawShieldOrbit, drawTitanAura, drawZone } from '../engine/effectsRenderer';
+import { ENEMY_DEATH_ANIM_SEC } from '../engine/rpgEngine';
+import { AtlasData, Direction, EnemyEntity, MapData, SimulationState } from '../types/game';
 
 interface GameCanvasProps {
   state: SimulationState;
@@ -109,6 +111,50 @@ function drawCompositeActor(
     }
   }
   return drewParts > 0;
+}
+
+/**
+ * Раскладка состояний спрайтов мобов (проверена по atlas.json и отрисовкой кадров):
+ * по 4 состояния на группу, внутри группы +0=вниз, +1=вправо, +2=вверх, +3=влево:
+ * 0 — покой, 4 — ходьба, 8 — получение удара, 12 — смерть, 16 — атака (у некоторых мобов есть 20 — вторая атака).
+ * Мобы боковые, поэтому берём только «вправо»/«влево» по faceRight.
+ */
+const MOB_GROUP = { IDLE: 0, WALK: 4, HIT: 8, DEATH: 12, ATTACK: 16 } as const;
+const ENEMY_ATTACK_ANIM_SEC = 0.55;
+
+function pickMobAnimation(
+  atlas: AtlasData,
+  enemy: EnemyEntity,
+  timeSec: number
+): { stateIdx: number; frame: number; alpha: number } {
+  const side = enemy.faceRight ? 1 : 3;
+  const states = atlas.actors[enemy.actorId] || [];
+  const framesOf = (idx: number): number => (states[idx] ? states[idx].length : 0);
+  const progressFrame = (idx: number, progress: number): number => {
+    const n = Math.max(1, framesOf(idx));
+    return Math.min(n - 1, Math.max(0, Math.floor(progress * n)));
+  };
+
+  if (enemy.deathTimer > 0 || enemy.hp <= 0) {
+    const idx = MOB_GROUP.DEATH + side;
+    const prog = 1 - Math.max(0, enemy.deathTimer) / ENEMY_DEATH_ANIM_SEC;
+    return { stateIdx: framesOf(idx) > 0 ? idx : side, frame: progressFrame(idx, prog), alpha: prog > 0.8 ? 1 - (prog - 0.8) * 5 : 1 };
+  }
+  if (enemy.attackAnim > 0 && framesOf(MOB_GROUP.ATTACK + side) > 0) {
+    const idx = MOB_GROUP.ATTACK + side;
+    return { stateIdx: idx, frame: progressFrame(idx, 1 - enemy.attackAnim / ENEMY_ATTACK_ANIM_SEC), alpha: 1 };
+  }
+  if ((enemy.stunTimer > 0 || enemy.hurtTimer > 0.05) && framesOf(MOB_GROUP.HIT + side) > 0) {
+    const idx = MOB_GROUP.HIT + side;
+    const prog = enemy.stunTimer > 0 ? 0.2 + 0.3 * Math.abs(Math.sin(timeSec * 9)) : 1 - enemy.hurtTimer / 0.18;
+    return { stateIdx: idx, frame: progressFrame(idx, prog), alpha: 1 };
+  }
+  if (enemy.animState === 'WALK' && framesOf(MOB_GROUP.WALK + side) > 0) {
+    const idx = MOB_GROUP.WALK + side;
+    return { stateIdx: idx, frame: Math.floor(enemy.walkPhase) % Math.max(1, framesOf(idx)), alpha: 1 };
+  }
+  const idx = MOB_GROUP.IDLE + side;
+  return { stateIdx: idx, frame: Math.floor(enemy.animPhase * 0.55) % Math.max(1, framesOf(idx)), alpha: 1 };
 }
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
@@ -339,6 +385,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
     }
 
+    // 4b. Зоны урона («Ледяное поле»)
+    for (const zone of state.zones) {
+      drawZone(
+        ctx,
+        zone,
+        Math.round(zone.x * TILE_PX - camX + TILE_PX / 2),
+        Math.round(zone.y * TILE_PX - camY + TILE_PX / 2),
+        TILE_PX,
+        timeSec
+      );
+    }
+
     // 5. NPCs
     for (const npc of state.npcs) {
       const px = Math.round(npc.x * TILE_PX - camX + TILE_PX / 2);
@@ -349,16 +407,38 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.ellipse(px, py + 11, 10, 4, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const drewSprite = drawCompositeActor(ctx, atlas, npc.actorId, 0, Math.floor(timeSec * 2), px, py, ACTOR_SCALE);
+      // NPC оживает: поворачивается к герою, когда тот рядом, и слегка «дышит».
+      const nDx = state.hero.x - npc.x;
+      const nDy = state.hero.y - npc.y;
+      const nearHero = Math.hypot(nDx, nDy) < 6;
+      const npcStates = atlas.actors[npc.actorId]?.length ?? 0;
+      let npcDir: Direction = 2;
+      if (nearHero) {
+        npcDir = Math.abs(nDx) > Math.abs(nDy) * 1.3 ? (nDx > 0 ? 3 : 1) : nDy > 0 ? 2 : 0;
+      }
+      const npcStateIdx = npcStates >= 4 ? HERO_DIR_OFFSET[npcDir] : 0;
+      const breathe = Math.sin(timeSec * 2.2 + npc.x) * 0.9;
+      const drewSprite = drawCompositeActor(
+        ctx,
+        atlas,
+        npc.actorId,
+        npcStateIdx,
+        Math.floor(timeSec * 1.7 + npc.x),
+        px,
+        py + breathe,
+        ACTOR_SCALE
+      );
       if (!drewSprite) {
         ctx.fillStyle = npc.role === 'MERCHANT' ? '#0EA5E9' : '#10B981';
         ctx.fillRect(px - 8, py - 12, 16, 20);
       }
 
+      // Маркер над головой подпрыгивает.
+      const markY = py - 26 + Math.sin(timeSec * 4 + npc.y) * 2;
       ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.fillStyle = npc.role === 'MERCHANT' ? '#38BDF8' : state.questTurnInReady ? '#FBBF24' : '#34D399';
-      ctx.fillText(npc.role === 'MERCHANT' ? '₽' : state.questTurnInReady ? '?' : '!', px, py - 26);
+      ctx.fillText(npc.role === 'MERCHANT' ? '₽' : state.questTurnInReady ? '?' : '!', px, markY);
 
       ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
       const nw = ctx.measureText(npc.name).width;
@@ -379,23 +459,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.fill();
 
       const actorScale = enemy.isBoss ? ACTOR_SCALE * 1.25 : ACTOR_SCALE;
-      const distHero = Math.hypot(enemy.x - state.hero.x, enemy.y - state.hero.y);
-      const mobStateIdx =
-        enemy.attackCooldown > (enemy.isBoss ? 0.72 : 0.98)
-          ? 4 + enemy.dir
-          : enemy.aggro && distHero > 1.35 && enemy.stunTimer <= 0
-          ? 8 + enemy.dir
-          : enemy.dir;
+      const anim = pickMobAnimation(atlas, enemy, timeSec);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, anim.alpha));
       const drewMob = drawCompositeActor(
         ctx,
         atlas,
         enemy.actorId,
-        mobStateIdx,
-        enemy.animPhase,
+        anim.stateIdx,
+        anim.frame,
         px,
         py,
         actorScale
       );
+      ctx.restore();
 
       if (!drewMob) {
         ctx.fillStyle = enemy.isBoss ? '#DC2626' : '#991B1B';
@@ -403,6 +480,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.arc(px, py - 2, enemy.isBoss ? 12 : 9, 0, Math.PI * 2);
         ctx.fill();
       }
+
+      const isDying = enemy.deathTimer > 0 || enemy.hp <= 0;
+      if (isDying) continue;
 
       if (enemy.stunTimer > 0) {
         ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
@@ -451,23 +531,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.arc(hx, hy, 64, 0, Math.PI * 2);
       ctx.fill();
 
-      if (hero.lightningShieldOn) {
-        ctx.save();
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([5, 3]);
-        ctx.beginPath();
-        ctx.arc(hx, hy - 3, 20, timeSec * 2.4, timeSec * 2.4 + Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
-      if (hero.titanPowerTimer > 0) {
-        ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(hx, hy - 3, 17, 0, Math.PI * 2);
-        ctx.stroke();
-      }
+      if (hero.titanPowerTimer > 0) drawTitanAura(ctx, hx, hy, timeSec, hero.titanPowerTimer);
 
       ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
       ctx.beginPath();
@@ -485,7 +549,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         frameTick = Math.min(9, Math.max(0, Math.floor(((0.42 - hero.animTimer) / 0.42) * 10)));
       } else if (hero.animState === 'WALK') {
         actorStateIdx = 4 + dirOff;
-        frameTick = timeSec * 9.5;
+        // Кадр ходьбы привязан к пройденному пути: ноги не «скользят» и не топчутся на месте.
+        frameTick = hero.walkPhase * 3.4;
       }
 
       const drewHero = drawCompositeActor(
@@ -505,6 +570,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         ctx.fillRect(hx - 8, hy - 12, 16, 20);
       }
 
+      if (hero.lightningShieldOn) drawShieldOrbit(ctx, hx, hy, timeSec);
+
       if (hero.hurtTimer > 0) {
         ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
         ctx.beginPath();
@@ -517,62 +584,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     for (const fx of state.effects) {
       const fxX = Math.round(fx.x * TILE_PX - camX + TILE_PX / 2);
       const fxY = Math.round(fx.y * TILE_PX - camY + TILE_PX / 2);
-      const progress = 1 - fx.ttl / Math.max(0.01, fx.maxTtl);
-      const alpha = Math.max(0, 1 - progress);
-      const radPx = fx.radius * TILE_PX * (0.45 + 0.55 * progress);
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      if (fx.kind === 'SLASH') {
-        ctx.strokeStyle = '#FDE68A';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, 13 + progress * 7, -0.7, 1.3);
-        ctx.stroke();
-      } else if (fx.kind === 'FIRE_NOVA') {
-        ctx.fillStyle = 'rgba(249, 115, 22, 0.25)';
-        ctx.strokeStyle = '#FB923C';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (fx.kind === 'AVALANCHE') {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
-        ctx.strokeStyle = '#F59E0B';
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (fx.kind === 'BLIZZARD' || fx.kind === 'ICE_LANCE') {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
-        ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else if (fx.kind === 'LIGHTNING') {
-        ctx.strokeStyle = '#7DD3FC';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, radPx, 0, Math.PI * 2);
-        ctx.stroke();
-      } else if (fx.kind === 'HEAL') {
-        ctx.strokeStyle = '#34D399';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, 11 + progress * 12, 0, Math.PI * 2);
-        ctx.stroke();
-      } else if (fx.kind === 'LEVEL_UP') {
-        ctx.strokeStyle = '#FBBF24';
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(fxX, fxY, 14 + progress * 24, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-      ctx.restore();
+      drawEffect(ctx, fx, fxX, fxY, TILE_PX, timeSec);
     }
 
     // 9. Floating Numbers

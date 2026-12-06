@@ -1,5 +1,28 @@
 import React, { useEffect, useState } from 'react';
-import { Pause, Play, RotateCcw, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Brain,
+  Droplets,
+  Dumbbell,
+  Flame,
+  FlaskConical,
+  Heart,
+  Mountain,
+  Pause,
+  Play,
+  RotateCcw,
+  Shield,
+  Snowflake,
+  Sparkles,
+  Sword,
+  Swords,
+  Volume2,
+  VolumeX,
+  Wind,
+  X,
+  Zap,
+} from 'lucide-react';
+import { SKILL_COLORS } from '../engine/effectsRenderer';
 import { countPotions } from '../engine/rpgEngine';
 import {
   AdaptiveTactic,
@@ -29,6 +52,22 @@ const TACTIC_LABELS: Record<AdaptiveTactic, string> = {
   QUEST_HUNTER: 'Задания',
 };
 
+const SKILL_ICONS: React.ComponentType<{ className?: string; style?: React.CSSProperties }>[] = [
+  Mountain, // 0 Землетрясение
+  Swords, // 1 Сила титанов
+  Flame, // 2 Искра огня
+  ArrowUpRight, // 3 Ледяная стрела
+  Zap, // 4 Щит молний
+  Snowflake, // 5 Ледяное поле
+  Shield, // 6 Природная броня
+  Sparkles, // 7 Скрытый потенциал
+  Dumbbell, // 8 Несокрушимая мощь
+  Wind, // 9 Молниеносность
+  Brain, // 10 Ясный разум
+  Droplets, // 11 Кровь мага
+  Sword, // 12 Танец клинка
+];
+
 const SLOT_LABELS: { key: keyof SimulationState['hero']['equipment']; label: string }[] = [
   { key: 'weapon', label: 'Оружие' },
   { key: 'helm', label: 'Шлем' },
@@ -37,6 +76,25 @@ const SLOT_LABELS: { key: keyof SimulationState['hero']['equipment']; label: str
   { key: 'belt', label: 'Пояс' },
   { key: 'amulet', label: 'Амулет' },
 ];
+
+const PotionSlot: React.FC<{ icon: React.ReactNode; count: number; color: string; hint: string }> = ({
+  icon,
+  count,
+  color,
+  hint,
+}) => (
+  <div
+    title={`Зелье ${hint}: ${count} шт.`}
+    className="relative w-9 h-9 rounded border flex items-center justify-center bg-[#0A0F18]"
+    style={{ borderColor: count > 0 ? `${color}99` : '#334155', color: count > 0 ? color : '#475569' }}
+  >
+    {icon}
+    <span className="absolute bottom-0 right-0.5 text-[9px] font-mono-num font-bold text-slate-100 tabular-nums">
+      {count}
+    </span>
+    <span className="absolute top-0 left-0.5 text-[8px] font-mono-num text-slate-400">{hint}</span>
+  </div>
+);
 
 export const GameHud: React.FC<GameHudProps> = ({
   state,
@@ -59,6 +117,19 @@ export const GameHud: React.FC<GameHudProps> = ({
   const hpPct = Math.min(100, (hero.hp / Math.max(1, hero.maxHp)) * 100);
   const mpPct = Math.min(100, (hero.mp / Math.max(1, hero.maxMp)) * 100);
   const xpPct = Math.min(100, (hero.xp / Math.max(1, hero.xpNext)) * 100);
+
+  const buffs: { label: string; color: string; time?: number }[] = [];
+  if (hero.titanPowerTimer > 0) {
+    buffs.push({ label: 'Сила титанов', color: '#F87171', time: Math.ceil(hero.titanPowerTimer) });
+  }
+  if (hero.lightningShieldOn) buffs.push({ label: 'Щит молний', color: '#38BDF8' });
+  if (hero.lifesteal > 0) buffs.push({ label: `Вампиризм ${hero.lifesteal}%`, color: '#34D399' });
+
+  // Ближайший босс с агро или рядом — для полосы босса вверху экрана.
+  const boss = state.enemies
+    .filter((e) => e.isBoss && e.hp > 0 && e.deathTimer <= 0)
+    .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y))[0];
+  const bossVisible = boss && (boss.aggro || Math.hypot(boss.x - hero.x, boss.y - hero.y) < 12);
 
   const hpPotions = countPotions(hero, db, 'HP');
   const mpPotions = countPotions(hero, db, 'MP');
@@ -116,21 +187,38 @@ export const GameHud: React.FC<GameHudProps> = ({
                 </span>
               </div>
 
-              <div className="relative h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
+              <div className="relative h-2 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-sky-700 to-sky-400 transition-all duration-150"
                   style={{ width: `${mpPct}%` }}
                 />
+                <span className="absolute inset-0 flex items-center justify-center text-[8px] font-mono-num font-semibold text-white leading-none tabular-nums">
+                  {Math.ceil(hero.mp)}/{hero.maxMp}
+                </span>
               </div>
             </div>
           </div>
 
-          <div className="h-0.5 bg-[#070A0F] rounded-sm overflow-hidden">
+          <div className="relative h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden" title={`Опыт ${hero.xp}/${hero.xpNext}`}>
             <div
-              className="h-full bg-amber-400 transition-all duration-200"
+              className="h-full bg-gradient-to-r from-amber-600 to-amber-300 transition-all duration-200"
               style={{ width: `${xpPct}%` }}
             />
           </div>
+          {buffs.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {buffs.map((b) => (
+                <span
+                  key={b.label}
+                  className="px-1.5 py-px rounded text-[9px] font-semibold font-mono-num tabular-nums border"
+                  style={{ color: b.color, borderColor: `${b.color}66`, backgroundColor: `${b.color}1A` }}
+                >
+                  {b.label}
+                  {b.time != null ? ` ${b.time}с` : ''}
+                </span>
+              ))}
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-300 tabular-nums">
             <span>А{hero.atk}</span>
@@ -166,6 +254,23 @@ export const GameHud: React.FC<GameHudProps> = ({
           )}
         </div>
       </div>
+
+      {bossVisible && boss && (
+        <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 w-[min(420px,44vw)]">
+          <div className="text-center font-display text-[12px] font-bold text-amber-200 drop-shadow [text-shadow:0_1px_2px_#000]">
+            {boss.name}
+          </div>
+          <div className="relative h-3 bg-[#070A0F]/90 border border-[#B48E4A]/70 rounded-sm overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-red-800 via-red-600 to-amber-500 transition-all duration-150"
+              style={{ width: `${Math.max(0, (boss.hp / Math.max(1, boss.maxHp)) * 100)}%` }}
+            />
+            <span className="absolute inset-0 flex items-center justify-center text-[9px] font-mono-num font-semibold text-white tabular-nums">
+              {Math.max(0, Math.ceil(boss.hp))} / {boss.maxHp}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* CENTER COMPACT MODAL RPG WINDOWS */}
       {openWindow !== 'NONE' && (
@@ -319,7 +424,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                       className="p-2.5 bg-[#090D14] border border-slate-800 rounded space-y-1"
                     >
                       <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-slate-100">{skill.name}</span>
+                        <span className="font-semibold" style={{ color: SKILL_COLORS[idx] || '#F1F5F9' }}>
+                          {skill.name}
+                          {skill.type === 'passive' && <span className="ml-1 text-[9px] text-slate-500">пассив</span>}
+                          {skill.type === 'toggle' && <span className="ml-1 text-[9px] text-slate-500">аура</span>}
+                        </span>
                         <span className="font-mono-num text-amber-400 tabular-nums">Ур. {lvl}/5</span>
                       </div>
                       <p className="text-[11px] text-slate-400 leading-snug">{skill.desc}</p>
@@ -442,13 +551,85 @@ export const GameHud: React.FC<GameHudProps> = ({
           ))}
         </div>
 
+        <div className="pointer-events-auto order-last sm:order-none mx-auto flex items-end gap-1 bg-[#0C1119]/88 backdrop-blur-sm border border-[#B48E4A]/50 rounded-md p-1.5 shadow-lg">
+          <PotionSlot icon={<Heart className="w-4 h-4" />} count={hpPotions} color="#34D399" hint="HP" />
+          <PotionSlot icon={<FlaskConical className="w-4 h-4" />} count={mpPotions} color="#60A5FA" hint="MP" />
+          <div className="w-px self-stretch bg-slate-700/70 mx-0.5" />
+          {db.skills.map((skill, idx) => {
+            if (skill.type === 'passive') return null;
+            const lvl = hero.skillLevels[idx] || 0;
+            const cd = hero.skillCooldowns[idx] || 0;
+            const cdMax = Math.max(1, skill.cooldown);
+            const color = SKILL_COLORS[idx] || '#FBBF24';
+            const Icon = SKILL_ICONS[idx] || Sparkles;
+            const learned = lvl > 0;
+            const noMana = learned && hero.mp < skill.mpCost && skill.type !== 'toggle';
+            const active =
+              (idx === 4 && hero.lightningShieldOn) || (idx === 1 && hero.titanPowerTimer > 0);
+            return (
+              <div
+                key={skill.id}
+                title={`${skill.name} — ур. ${lvl}/5. ${skill.desc}`}
+                className="relative w-9 h-9 rounded border flex items-center justify-center overflow-hidden"
+                style={{
+                  borderColor: learned ? (active ? '#FDE68A' : `${color}AA`) : '#334155',
+                  backgroundColor: '#0A0F18',
+                  boxShadow: active ? `0 0 8px ${color}` : undefined,
+                  opacity: learned ? 1 : 0.4,
+                }}
+              >
+                <Icon className="w-5 h-5" style={{ color: noMana ? '#64748B' : color }} />
+                {cd > 0 && (
+                  <div
+                    className="absolute inset-x-0 bottom-0 bg-slate-950/75"
+                    style={{ height: `${Math.min(100, (cd / cdMax) * 100)}%` }}
+                  />
+                )}
+                {cd > 0 && (
+                  <span className="absolute inset-0 flex items-center justify-center text-[11px] font-mono-num font-bold text-white tabular-nums [text-shadow:0_1px_2px_#000]">
+                    {cd >= 10 ? Math.ceil(cd) : cd.toFixed(1)}
+                  </span>
+                )}
+                <span className="absolute top-0 left-0.5 text-[8px] font-mono-num font-semibold text-slate-300">
+                  {skill.key}
+                </span>
+                <span className="absolute bottom-0 right-0.5 text-[8px] font-mono-num font-bold text-amber-300">
+                  {lvl > 0 ? lvl : ''}
+                </span>
+              </div>
+            );
+          })}
+          <div className="w-px self-stretch bg-slate-700/70 mx-0.5" />
+          <div className="grid grid-cols-7 gap-0.5">
+            {db.skills.map((skill, idx) => {
+              if (skill.type !== 'passive') return null;
+              const lvl = hero.skillLevels[idx] || 0;
+              const color = SKILL_COLORS[idx] || '#94A3B8';
+              const Icon = SKILL_ICONS[idx] || Sparkles;
+              return (
+                <div
+                  key={skill.id}
+                  title={`${skill.name} — ур. ${lvl}/5. ${skill.desc}`}
+                  className="relative w-[17px] h-[17px] rounded-sm border flex items-center justify-center"
+                  style={{
+                    borderColor: lvl > 0 ? `${color}99` : '#1E293B',
+                    backgroundColor: '#0A0F18',
+                    opacity: lvl > 0 ? 1 : 0.35,
+                  }}
+                >
+                  <Icon className="w-3 h-3" style={{ color }} />
+                  {lvl > 0 && (
+                    <span className="absolute -bottom-1 -right-0.5 text-[7px] font-mono-num font-bold text-amber-300 leading-none">
+                      {lvl}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
         <div className="pointer-events-auto flex items-center gap-1 bg-[#0C1119]/84 backdrop-blur-sm border border-[#B48E4A]/40 rounded p-1 shadow-lg">
-          <span className="hidden sm:inline px-1.5 text-[10px] font-mono-num text-emerald-300 tabular-nums">
-            HP×{hpPotions}
-          </span>
-          <span className="hidden sm:inline px-1.5 text-[10px] font-mono-num text-sky-300 tabular-nums border-r border-slate-800 pr-2 mr-0.5">
-            MP×{mpPotions}
-          </span>
           {([1, 2, 4] as const).map((sp) => (
             <button
               key={sp}

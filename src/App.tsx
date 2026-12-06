@@ -234,6 +234,40 @@ export default function App() {
         />
       )}
 
+      {/* Victory Overlay */}
+      {sim.phase === 'VICTORY' && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#070A0F]/80 backdrop-blur-sm p-6">
+          <div className="max-w-md w-full bg-[#0D121B]/95 border border-[#B48E4A]/60 rounded-lg p-8 text-center space-y-5 shadow-2xl">
+            <h1 className="font-display text-2xl font-bold text-amber-300">Победа!</h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Бурхан выполнил все задания и одолел Тень в Небытии. Игра пройдена без участия игрока.
+            </p>
+            <div className="grid grid-cols-2 gap-2 text-left text-xs">
+              {[
+                ['Уровень', sim.hero.level],
+                ['Время', `${Math.floor(sim.elapsedSec / 60)} мин ${Math.floor(sim.elapsedSec % 60)} с`],
+                ['Побеждено врагов', sim.hero.kills],
+                ['Смертей', sim.hero.deaths],
+                ['Золото', sim.hero.gold],
+                ['Локаций открыто', sim.visitedMaps.length],
+              ].map(([label, value]) => (
+                <div key={String(label)} className="bg-[#090D14] border border-slate-800 rounded px-3 py-2">
+                  <div className="text-[11px] text-slate-400">{label}</div>
+                  <div className="font-mono-num font-semibold text-slate-100 tabular-nums">{value}</div>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={handleRestart}
+              className="w-full py-3 px-6 text-sm font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md transition-colors"
+            >
+              Начать заново
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Pause Overlay */}
       {sim.phase === 'PAUSED' && openWindow === 'NONE' && (
         <div className="fixed inset-0 z-10 flex items-center justify-center bg-black/50 pointer-events-none">
