@@ -31,6 +31,26 @@ export function nextUid(prefix: string): string {
   return `${prefix}_${uidCounter}`;
 }
 
+/** Call after restoring a save: moves uidCounter past every id already in the state. */
+export function syncUidCounter(state: SimulationState): void {
+  let max = uidCounter;
+  const scan = (id?: string) => {
+    if (!id) return;
+    const n = Number(id.slice(id.lastIndexOf('_') + 1));
+    if (Number.isFinite(n) && n > max) max = n;
+  };
+  state.logs?.forEach((l) => scan(l.id));
+  state.enemies?.forEach((e) => scan(e.uid));
+  state.drops?.forEach((d) => scan(d.uid));
+  state.resources?.forEach((r) => scan(r.uid));
+  state.npcs?.forEach((n) => scan(n.uid));
+  state.effects?.forEach((f) => scan(f.id));
+  state.floatingTexts?.forEach((f) => scan(f.id));
+  state.hero?.inventory?.forEach((i) => scan(i.uid));
+  state.companion?.hero?.inventory?.forEach((i) => scan(i.uid));
+  uidCounter = max;
+}
+
 // Authentic J2ME direction order: 0=UP, 1=LEFT, 2=DOWN, 3=RIGHT
 export function dirFromDelta(dx: number, dy: number): Direction {
   if (Math.abs(dy) >= Math.abs(dx)) {
@@ -733,11 +753,14 @@ export function loadMapIntoState(
     }
   }
 
-  for (let i = 0; i < Math.min(targetEnemyCount, candidatePoints.length); i++) {
+  // The boss takes the last spawned slot. Comparing against candidatePoints.length
+  // skipped the boss whenever the map had more spawn points than targetEnemyCount.
+  const spawnCount = Math.min(targetEnemyCount, candidatePoints.length);
+  for (let i = 0; i < spawnCount; i++) {
     const [ex, ey] = candidatePoints[i];
 
     let def: MonsterDef;
-    if (i === candidatePoints.length - 1 && bossDefs.length > 0) {
+    if (i === spawnCount - 1 && bossDefs.length > 0) {
       def = bossDefs[0];
     } else {
       const src = regularDefs.length > 0 ? regularDefs : pool;
@@ -816,10 +839,21 @@ export function loadMapIntoState(
   pushLog(state, 'SYSTEM', `Вход в локацию: ${map.name}`);
 }
 
+// Last reveal per actor (hero or companion): tile and the explored array it produced.
+// Skipping only when both match keeps resets and aiRecovery's fog re-opening working,
+// because those replace the array.
+const fogRevealCache = new WeakMap<HeroState, { tileKey: string; cells: string[] }>();
+
 export function revealFogAroundHero(state: SimulationState, map: MapData): void {
-  const set = new Set(state.exploredCells[map.id] || []);
   const hx = Math.round(state.hero.x);
   const hy = Math.round(state.hero.y);
+  const tileKey = `${map.id}:${hx},${hy}`;
+  const existing = state.exploredCells[map.id];
+  const cached = fogRevealCache.get(state.hero);
+  if (existing && cached && cached.tileKey === tileKey && cached.cells === existing) return;
+
+  const set = new Set(existing || []);
+  const sizeBefore = set.size;
   const radius = 5;
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
@@ -832,7 +866,8 @@ export function revealFogAroundHero(state: SimulationState, map: MapData): void 
       }
     }
   }
-  state.exploredCells[map.id] = Array.from(set);
+  if (!existing || set.size !== sizeBefore) state.exploredCells[map.id] = Array.from(set);
+  fogRevealCache.set(state.hero, { tileKey, cells: state.exploredCells[map.id] });
 }
 
 function reachMaskForCompanion(map: MapData, x: number, y: number): Uint8Array {
@@ -1338,17 +1373,23 @@ export function applyVirtualKey(
         maxTtl: 0.22,
       });
 
-      let hitAny = false;
-      for (const enemy of [...state.enemies]) {
+      // Hit the nearest living enemy in reach, not the first one in the array.
+      let nearest: EnemyEntity | null = null;
+      let nearestD = 1.75;
+      for (const enemy of state.enemies) {
         if (enemy.hp <= 0) continue;
-        if (Math.hypot(enemy.x - hero.x, enemy.y - hero.y) <= 1.75) {
-          hero.dir = dirFromDelta(enemy.x - hero.x, enemy.y - hero.y);
-          damageEnemy(state, db, enemy, hero.atk, false);
-          hitAny = true;
-          break;
+        const d = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
+        if (d <= nearestD) {
+          nearest = enemy;
+          nearestD = d;
         }
       }
-      if (!hitAny) soundFx.slash();
+      if (nearest) {
+        hero.dir = dirFromDelta(nearest.x - hero.x, nearest.y - hero.y);
+        damageEnemy(state, db, nearest, hero.atk, false);
+      } else {
+        soundFx.slash();
+      }
       break;
     }
     case 'SKILL_1': {
@@ -1431,11 +1472,6 @@ export function applyVirtualKey(
       const lvl = hero.skillLevels[3] || 0;
       const def = db.skills[3];
       if (lvl <= 0 || !def || hero.skillCooldowns[3] > 0 || hero.mp < def.mpCost) break;
-      hero.mp -= def.mpCost;
-      hero.skillCooldowns[3] = def.cooldown;
-      hero.animState = 'CAST';
-      hero.animTimer = 0.42;
-      soundFx.spell();
 
       let target: EnemyEntity | null = null;
       let bestD = 5.2;
@@ -1447,6 +1483,14 @@ export function applyVirtualKey(
           target = enemy;
         }
       }
+      // No target in range: do not spend mana or start the cooldown.
+      if (!target) break;
+
+      hero.mp -= def.mpCost;
+      hero.skillCooldowns[3] = def.cooldown;
+      hero.animState = 'CAST';
+      hero.animTimer = 0.42;
+      soundFx.spell();
 
       if (target) {
         hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);

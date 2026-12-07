@@ -8,7 +8,7 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { computeReachableMask, findNextMapToward, isWalkable } from './pathfinding';
+import { computeReachableMask, findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
 import { buildRouteNetwork } from './routePlanner';
 import {
   buyRecommendedSupplies,
