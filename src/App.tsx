@@ -3,7 +3,7 @@ import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
 import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, loadMapIntoState, stepSimulation, updateCompanionAI } from './engine/rpgEngine';
+import { createInitialSimulation, loadMapIntoState, stepSimulation, syncUidCounter, updateCompanionAI } from './engine/rpgEngine';
 import { repairCompanionPosition, resetBrainIfIdle } from './engine/aiRecovery';
 import { computeReachableMask } from './engine/pathfinding';
 import {
@@ -116,6 +116,8 @@ export default function App() {
         const saved = readSavedGame(maps.length);
         if (saved) {
           Object.assign(initial, saved.simulation);
+          // Ids in the save were issued by the previous page session; continue after them.
+          syncUidCounter(initial);
           initial.phase = saved.simulation.phase === 'TITLE_MENU' ? 'PLAYING' : saved.simulation.phase;
           // Preserve progress and append slots for newly added skills.
           initial.hero.skillLevels = db.skills.map((_, idx) => initial.hero.skillLevels?.[idx] || 0);
