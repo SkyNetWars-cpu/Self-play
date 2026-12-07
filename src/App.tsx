@@ -2,8 +2,21 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { GameCanvas } from './components/GameCanvas';
 import { GameHud } from './components/GameHud';
 import { soundFx } from './engine/audio';
-import { computeHumanBotAction, createBotMemory, HumanBotMemory } from './engine/humanBot';
-import { createInitialSimulation, loadMapIntoState, stepSimulation, syncUidCounter, updateCompanionAI } from './engine/rpgEngine';
+import { preloadAtlasSheets } from './engine/hdTextures';
+import {
+  computeHumanBotAction,
+  createBotMemory,
+  HumanBotMemory,
+  stepCachedPathSteering,
+} from './engine/humanBot';
+import {
+  createInitialSimulation,
+  loadMapIntoState,
+  recomputeHeroStats,
+  stepSimulation,
+  syncUidCounter,
+  updateCompanionAI,
+} from './engine/rpgEngine';
 import { repairCompanionPosition, resetBrainIfIdle } from './engine/aiRecovery';
 import { computeReachableMask } from './engine/pathfinding';
 import {
@@ -122,6 +135,18 @@ export default function App() {
           // Preserve progress and append slots for newly added skills.
           initial.hero.skillLevels = db.skills.map((_, idx) => initial.hero.skillLevels?.[idx] || 0);
           initial.hero.skillCooldowns = db.skills.map((_, idx) => initial.hero.skillCooldowns?.[idx] || 0);
+          if (initial.companion?.hero) {
+            initial.companion.hero.skillLevels = db.skills.map(
+              (_, idx) => initial.companion.hero.skillLevels?.[idx] || 0
+            );
+            initial.companion.hero.skillCooldowns = db.skills.map(
+              (_, idx) => initial.companion.hero.skillCooldowns?.[idx] || 0
+            );
+            recomputeHeroStats(initial.companion.hero, db);
+            if (!initial.companion.visitedMaps) {
+              initial.companion.visitedMaps = [initial.companion.lastMapId || initial.currentMapId];
+            }
+          }
           botMemRef.current = {
             ...createBotMemory(),
             ...saved.botMemory,
@@ -153,6 +178,11 @@ export default function App() {
         if (repairedZapolyaryeSave) {
           writeSavedGame(initial, botMemRef.current);
         }
+        await Promise.race([
+          preloadAtlasSheets(atlas),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
+        if (cancelled) return;
         setAssets({ atlas, maps, db });
         setRenderTick((t) => t + 1);
       } catch (err) {
@@ -226,6 +256,17 @@ export default function App() {
             updateCompanionAI(sim, assets.maps, assets.db, companionThinkElapsed);
             companionThinkElapsed = 0;
           }
+
+          // O(1) substep path steering prevents corner overshoots between 140 ms BFS ticks.
+          const activeMap = assets.maps[sim.currentMapId];
+          if (activeMap && botThinkElapsed < 0.14) {
+            const steered = stepCachedPathSteering(sim, activeMap, botMemRef.current, currentBotKey);
+            currentBotKey = steered.key;
+            if (steered.shouldReplan) {
+              botThinkElapsed = 0.14;
+            }
+          }
+
           if (botThinkElapsed >= 0.14) {
             currentBotKey = computeHumanBotAction(
               sim,

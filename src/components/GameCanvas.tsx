@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { getGroundDetailPattern, getHdSpriteCanvas, HD_SCALE } from '../engine/hdTextures';
+import { getGroundDetailPattern, getHdSpriteCanvas, HD_SCALE, subscribeTextureReady } from '../engine/hdTextures';
+import { getMapPlacedProps } from '../engine/mapProps';
 import { AtlasData, Direction, MapData, SimulationState } from '../types/game';
 
 interface GameCanvasProps {
@@ -9,10 +10,11 @@ interface GameCanvasProps {
   renderTick: number;
 }
 
-// 1:1 native Scale2x HD tile size (16px * 2 = 32px) gives a wide tactical RPG field of view
-const TILE_PX = 32;
-const TILE_SCALE = TILE_PX / 16; // 2x
-const ACTOR_SCALE = 1.75;
+// Wide tactical RPG camera (~2.1x larger visible map area than 32px tiles)
+const TILE_PX = 22;
+const TILE_SCALE = TILE_PX / 16; // 1.375x
+const ACTOR_SCALE = 1.25;
+const ZOOM_RATIO = TILE_PX / 32;
 
 // Verified from atlas.json: actor 34 animation direction offsets are +0=DOWN, +1=RIGHT, +2=UP, +3=LEFT
 const HERO_DIR_OFFSET: Record<Direction, number> = {
@@ -35,14 +37,14 @@ function drawHdAtlasSprite(
 ): boolean {
   const sp = atlas.sprites[spriteIdx];
   if (!sp) return false;
-  const [, , , tr, w, h] = sp;
+  const [, , , tr] = sp;
   const hdSprite = getHdSpriteCanvas(atlas, spriteIdx);
   if (!hdSprite) return false;
 
-  const sw = w * HD_SCALE;
-  const sh = h * HD_SCALE;
-  const dw = Math.round(w * scale);
-  const dh = Math.round(h * scale);
+  const sw = hdSprite.width;
+  const sh = hdSprite.height;
+  const dw = Math.round((sw / HD_SCALE) * scale);
+  const dh = Math.round((sh / HD_SCALE) * scale);
 
   if (tr === 0) {
     ctx.drawImage(hdSprite, 0, 0, sw, sh, Math.round(destX), Math.round(destY), dw, dh);
@@ -154,10 +156,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [textureTick, setTextureTick] = useState(0);
   const [viewSize, setViewSize] = useState<{ w: number; h: number }>({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 720,
   });
+
+  useEffect(() => {
+    return subscribeTextureReady(() => setTextureTick((t) => t + 1));
+  }, []);
 
   useEffect(() => {
     const updateSize = () => {
@@ -230,8 +237,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       for (let tx = startCol; tx <= endCol; tx++) {
         const screenX = Math.round(tx * TILE_PX - camX);
         const screenY = Math.round(ty * TILE_PX - camY);
-        const tileId = map.tiles[ty]?.[tx] ?? -1;
+        let tileId = map.tiles[ty]?.[tx] ?? -1;
         const walkable = map.walk[ty]?.[tx] === 1;
+
+        if (tileId < 0) {
+          const neighbors = [
+            map.tiles[ty]?.[tx - 1] ?? -1,
+            map.tiles[ty]?.[tx + 1] ?? -1,
+            map.tiles[ty - 1]?.[tx] ?? -1,
+            map.tiles[ty + 1]?.[tx] ?? -1,
+          ].filter((id) => id >= 0);
+          if (neighbors.length >= 3) {
+            tileId = neighbors[0];
+          }
+        }
 
         let drew = false;
         if (tileId >= 0) {
@@ -261,35 +280,53 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     const timeSec = state.elapsedSec;
 
-    // 2. Portals
+    // 2. Portals (with authentic rune stone pad & hovering portal diamond when defined in map.actors)
+    const mapActorsSet = new Set(map.actors || []);
+    const hasPortalPad = mapActorsSet.has(7);
+    const hasPortalCrystal = mapActorsSet.has(31);
+    const hasPortalSpark = mapActorsSet.has(33);
     for (const portal of state.portals) {
       const px = Math.round(portal.x * TILE_PX - camX + TILE_PX / 2);
       const py = Math.round(portal.y * TILE_PX - camY + TILE_PX / 2);
       const pulse = 0.88 + Math.sin(timeSec * 3.2) * 0.12;
 
-      const grad = ctx.createRadialGradient(px, py, 2, px, py, 20 * pulse);
+      if (hasPortalPad) {
+        drawCompositeActor(ctx, atlas, 7, 0, 0, px, py + 1, 1.25 * ZOOM_RATIO);
+      }
+
+      const grad = ctx.createRadialGradient(px, py, 2, px, py, 16 * pulse);
       grad.addColorStop(0, portal.isWaypoint ? 'rgba(125, 211, 252, 0.7)' : 'rgba(251, 191, 36, 0.7)');
       grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.arc(px, py, 20 * pulse, 0, Math.PI * 2);
+      ctx.arc(px, py, 16 * pulse, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.strokeStyle = portal.isWaypoint ? '#38BDF8' : '#F59E0B';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.3;
       ctx.beginPath();
-      ctx.arc(px, py, 11 * pulse, 0, Math.PI * 2);
+      ctx.arc(px, py, 9 * pulse, 0, Math.PI * 2);
       ctx.stroke();
 
-      if (Math.hypot(portal.x - state.hero.x, portal.y - state.hero.y) < 9.0) {
-        ctx.font = '600 11px "Plus Jakarta Sans", sans-serif';
+      if (hasPortalCrystal) {
+        const hoverY = py - 7 + Math.sin(timeSec * 2.6 + portal.x) * 2;
+        drawCompositeActor(ctx, atlas, 31, 0, timeSec * 5, px, hoverY, 1.25 * ZOOM_RATIO);
+      }
+      if (hasPortalSpark) {
+        const sx = px + Math.cos(timeSec * 2.4 + portal.y) * 9;
+        const sy = py - 6 + Math.sin(timeSec * 3.1 + portal.x) * 3;
+        drawCompositeActor(ctx, atlas, 33, 0, timeSec * 7, sx, sy, 1.25 * ZOOM_RATIO);
+      }
+
+      if (Math.hypot(portal.x - state.hero.x, portal.y - state.hero.y) < 11.0) {
+        ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
         const label = portal.dstMapName;
         const tw = ctx.measureText(label).width;
-        ctx.fillStyle = 'rgba(9, 13, 20, 0.8)';
-        ctx.fillRect(px - tw / 2 - 5, py - 27, tw + 10, 15);
+        ctx.fillStyle = 'rgba(9, 13, 20, 0.82)';
+        ctx.fillRect(px - tw / 2 - 4, py - 22, tw + 8, 13);
         ctx.fillStyle = portal.isWaypoint ? '#7DD3FC' : '#FCD34D';
         ctx.textAlign = 'center';
-        ctx.fillText(label, px, py - 16);
+        ctx.fillText(label, px, py - 12);
       }
     }
 
@@ -303,46 +340,46 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (res.kind === 'HERB') {
         ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
         ctx.beginPath();
-        ctx.arc(rx, ry, 11, 0, Math.PI * 2);
+        ctx.arc(rx, ry, 8, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#10B981';
         ctx.beginPath();
-        ctx.arc(rx - 3.5, ry + bob, 4, 0, Math.PI * 2);
-        ctx.arc(rx + 3.5, ry + bob, 4, 0, Math.PI * 2);
-        ctx.arc(rx, ry - 4 + bob, 4, 0, Math.PI * 2);
+        ctx.arc(rx - 2.5, ry + bob, 3, 0, Math.PI * 2);
+        ctx.arc(rx + 2.5, ry + bob, 3, 0, Math.PI * 2);
+        ctx.arc(rx, ry - 3 + bob, 3, 0, Math.PI * 2);
         ctx.fill();
       } else if (res.kind === 'RUNE_SHRINE') {
         ctx.fillStyle = 'rgba(192, 132, 252, 0.25)';
         ctx.beginPath();
-        ctx.arc(rx, ry, 13, 0, Math.PI * 2);
+        ctx.arc(rx, ry, 10, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#475569';
-        ctx.fillRect(rx - 5, ry - 10, 10, 15);
+        ctx.fillRect(rx - 4, ry - 7, 8, 11);
         ctx.fillStyle = '#C084FC';
-        ctx.fillRect(rx - 2, ry - 6, 4, 6);
+        ctx.fillRect(rx - 1.5, ry - 4.5, 3, 4.5);
       } else {
         ctx.fillStyle = 'rgba(251, 191, 36, 0.26)';
         ctx.beginPath();
-        ctx.arc(rx, ry, 11, 0, Math.PI * 2);
+        ctx.arc(rx, ry, 8, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#FBBF24';
         ctx.beginPath();
-        ctx.moveTo(rx, ry - 7 + bob);
-        ctx.lineTo(rx + 6, ry + bob);
-        ctx.lineTo(rx, ry + 7 + bob);
-        ctx.lineTo(rx - 6, ry + bob);
+        ctx.moveTo(rx, ry - 5 + bob);
+        ctx.lineTo(rx + 4.5, ry + bob);
+        ctx.lineTo(rx, ry + 5 + bob);
+        ctx.lineTo(rx - 4.5, ry + bob);
         ctx.closePath();
         ctx.fill();
       }
 
-      if (Math.hypot(res.x - state.hero.x, res.y - state.hero.y) < 7.0) {
-        ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
+      if (Math.hypot(res.x - state.hero.x, res.y - state.hero.y) < 8.0) {
+        ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
         ctx.textAlign = 'center';
         ctx.fillStyle = 'rgba(9, 13, 20, 0.78)';
         const lw = ctx.measureText(res.label).width;
-        ctx.fillRect(rx - lw / 2 - 4, ry - 22, lw + 8, 14);
+        ctx.fillRect(rx - lw / 2 - 3, ry - 18, lw + 6, 12);
         ctx.fillStyle = res.kind === 'HERB' ? '#6EE7B7' : res.kind === 'RUNE_SHRINE' ? '#E9D5FF' : '#FDE68A';
-        ctx.fillText(res.label, rx, ry - 12);
+        ctx.fillText(res.label, rx, ry - 9);
       }
     }
 
@@ -353,285 +390,414 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (drop.isChest) {
         ctx.fillStyle = 'rgba(245, 158, 11, 0.2)';
         ctx.beginPath();
-        ctx.arc(px, py, 14, 0, Math.PI * 2);
+        ctx.arc(px, py, 10, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#78350F';
-        ctx.fillRect(px - 9, py - 7, 18, 14);
+        ctx.fillRect(px - 6.5, py - 5, 13, 10);
         ctx.strokeStyle = '#F59E0B';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(px - 9, py - 7, 18, 14);
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(px - 6.5, py - 5, 13, 10);
         ctx.fillStyle = '#FBBF24';
-        ctx.fillRect(px - 2, py - 1, 4, 3);
+        ctx.fillRect(px - 1.5, py - 1, 3, 2);
       } else {
-        const bob = Math.sin(timeSec * 4 + drop.x) * 2;
+        const bob = Math.sin(timeSec * 4 + drop.x) * 1.5;
         ctx.beginPath();
-        ctx.arc(px, py + bob, 5, 0, Math.PI * 2);
+        ctx.arc(px, py + bob, 3.8, 0, Math.PI * 2);
         ctx.fillStyle = '#F59E0B';
         ctx.fill();
         ctx.strokeStyle = '#FEF3C7';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1;
         ctx.stroke();
       }
     }
 
-    // 5. NPCs
+    // 5-8. Depth-sorted Environmental Props, NPCs, Enemies, Companion & Hero
+    const depthDrawables: { sortY: number; draw: () => void }[] = [];
+    const labelOverlays: (() => void)[] = [];
+
+    // 5a. Environmental Map Props (trees, houses, rocks, tents, dragon bones, banners, signposts, braziers)
+    const mapProps = getMapPlacedProps(map, atlas);
+    for (const prop of mapProps) {
+      if (
+        prop.x < startCol - 4 ||
+        prop.x > endCol + 4 ||
+        prop.y < startRow - 4 ||
+        prop.y > endRow + 4
+      ) {
+        continue;
+      }
+      const px = Math.round(prop.x * TILE_PX - camX + TILE_PX / 2);
+      const py = Math.round(prop.y * TILE_PX - camY + TILE_PX / 2);
+      const isRevealed =
+        exploredSet.has(`${prop.x},${prop.y}`) ||
+        exploredSet.has(`${prop.x},${prop.y + 1}`) ||
+        exploredSet.has(`${prop.x},${prop.y - 1}`) ||
+        exploredSet.has(`${prop.x + 1},${prop.y}`) ||
+        exploredSet.has(`${prop.x - 1},${prop.y}`) ||
+        Math.hypot(prop.x - state.hero.x, prop.y - state.hero.y) <= 7.5;
+
+      depthDrawables.push({
+        sortY: py + Math.round(prop.sortOffsetY * ZOOM_RATIO),
+        draw: () => {
+          ctx.save();
+          if (!isRevealed) ctx.globalAlpha = 0.62;
+          if (prop.actorId === 26) {
+            const flicker = 0.88 + Math.sin(timeSec * 9 + prop.x) * 0.12;
+            const fireGlow = ctx.createRadialGradient(px, py - 7, 2, px, py - 7, 22 * flicker);
+            fireGlow.addColorStop(0, 'rgba(251, 146, 60, 0.36)');
+            fireGlow.addColorStop(1, 'rgba(234, 88, 12, 0)');
+            ctx.fillStyle = fireGlow;
+            ctx.beginPath();
+            ctx.arc(px, py - 7, 22 * flicker, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          drawCompositeActor(
+            ctx,
+            atlas,
+            prop.actorId,
+            0,
+            prop.animated ? timeSec * 6 + prop.x : 0,
+            px,
+            py,
+            prop.scale * ZOOM_RATIO
+          );
+          ctx.restore();
+        },
+      });
+    }
+
+    // 5b. NPCs
     for (const npc of state.npcs) {
       const px = Math.round(npc.x * TILE_PX - camX + TILE_PX / 2);
       const py = Math.round(npc.y * TILE_PX - camY + TILE_PX / 2);
+      depthDrawables.push({
+        sortY: py + 7,
+        draw: () => {
+          ctx.fillStyle = 'rgba(0,0,0,0.45)';
+          ctx.beginPath();
+          ctx.ellipse(px, py + 8, 7.5, 3, 0, 0, Math.PI * 2);
+          ctx.fill();
 
-      ctx.fillStyle = 'rgba(0,0,0,0.45)';
-      ctx.beginPath();
-      ctx.ellipse(px, py + 11, 10, 4, 0, 0, Math.PI * 2);
-      ctx.fill();
+          const drewSprite = drawCompositeActor(ctx, atlas, npc.actorId, 0, Math.floor(timeSec * 2), px, py, ACTOR_SCALE);
+          if (!drewSprite) {
+            ctx.fillStyle = npc.role === 'MERCHANT' ? '#0EA5E9' : '#10B981';
+            ctx.fillRect(px - 6, py - 9, 12, 15);
+          }
+        },
+      });
+      labelOverlays.push(() => {
+        ctx.font = '700 11px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = npc.role === 'MERCHANT' ? '#38BDF8' : state.questTurnInReady ? '#FBBF24' : '#34D399';
+        ctx.fillText(npc.role === 'MERCHANT' ? '₽' : state.questTurnInReady ? '?' : '!', px, py - 19);
 
-      const drewSprite = drawCompositeActor(ctx, atlas, npc.actorId, 0, Math.floor(timeSec * 2), px, py, ACTOR_SCALE);
-      if (!drewSprite) {
-        ctx.fillStyle = npc.role === 'MERCHANT' ? '#0EA5E9' : '#10B981';
-        ctx.fillRect(px - 8, py - 12, 16, 20);
-      }
-
-      ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = npc.role === 'MERCHANT' ? '#38BDF8' : state.questTurnInReady ? '#FBBF24' : '#34D399';
-      ctx.fillText(npc.role === 'MERCHANT' ? '₽' : state.questTurnInReady ? '?' : '!', px, py - 26);
-
-      ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
-      const nw = ctx.measureText(npc.name).width;
-      ctx.fillStyle = 'rgba(9, 13, 20, 0.8)';
-      ctx.fillRect(px - nw / 2 - 4, py + 14, nw + 8, 13);
-      ctx.fillStyle = '#E2E8F0';
-      ctx.fillText(npc.name, px, py + 24);
+        ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+        const nw = ctx.measureText(npc.name).width;
+        ctx.fillStyle = 'rgba(9, 13, 20, 0.8)';
+        ctx.fillRect(px - nw / 2 - 3, py + 10, nw + 6, 12);
+        ctx.fillStyle = '#E2E8F0';
+        ctx.fillText(npc.name, px, py + 19);
+      });
     }
 
     // 6. Enemies
     for (const enemy of state.enemies) {
       const px = Math.round(enemy.x * TILE_PX - camX + TILE_PX / 2);
       const py = Math.round(enemy.y * TILE_PX - camY + TILE_PX / 2);
+      depthDrawables.push({
+        sortY: py + 7,
+        draw: () => {
+          ctx.fillStyle = enemy.isBoss ? 'rgba(220, 38, 38, 0.35)' : 'rgba(0, 0, 0, 0.42)';
+          ctx.beginPath();
+          ctx.ellipse(px, py + 8, enemy.isBoss ? 11 : 7.5, 3, 0, 0, Math.PI * 2);
+          ctx.fill();
 
-      ctx.fillStyle = enemy.isBoss ? 'rgba(220, 38, 38, 0.35)' : 'rgba(0, 0, 0, 0.42)';
-      ctx.beginPath();
-      ctx.ellipse(px, py + 11, enemy.isBoss ? 15 : 10, 4, 0, 0, Math.PI * 2);
-      ctx.fill();
+          const actorScale = enemy.isBoss ? ACTOR_SCALE * 1.25 : ACTOR_SCALE;
+          const actorStates = atlas.actors[enemy.actorId];
+          const mobDir = HERO_DIR_OFFSET[enemy.dir];
+          const hasActionStates = !!actorStates && actorStates.length >= 12;
+          const attackAnimTimer = enemy.attackAnimTimer ?? 0;
+          const mobStateIdx = hasActionStates
+            ? enemy.stunTimer > 0
+              ? mobDir
+              : attackAnimTimer > 0
+              ? 4 + mobDir
+              : enemy.isMoving
+              ? 8 + mobDir
+              : mobDir
+            : mobDir;
+          const attackDuration = enemy.isBoss ? 0.5 : 0.42;
+          const attackFrameCount = actorStates?.[4 + mobDir]?.length ?? 1;
+          const attackElapsed = Math.max(0, attackDuration - attackAnimTimer);
+          const mobFrameTick = attackAnimTimer > 0
+            ? (attackElapsed / attackDuration) * attackFrameCount
+            : enemy.animPhase;
+          const drewMob = drawCompositeActor(
+            ctx,
+            atlas,
+            enemy.actorId,
+            mobStateIdx,
+            mobFrameTick,
+            px,
+            py,
+            actorScale
+          );
 
-      const actorScale = enemy.isBoss ? ACTOR_SCALE * 1.25 : ACTOR_SCALE;
-      const actorStates = atlas.actors[enemy.actorId];
-      // All J2ME actors use the same four-direction atlas order.
-      // Match the verified actor 34 mapping above rather than assuming a separate mob order.
-      const mobDir = HERO_DIR_OFFSET[enemy.dir];
-      // The 12-state layout is the only layout with verified idle/attack/walk groups.
-      // Actors with fewer states safely use their own directional idle set.
-      const hasActionStates = !!actorStates && actorStates.length >= 12;
-      const attackAnimTimer = enemy.attackAnimTimer ?? 0;
-      const mobStateIdx = hasActionStates
-        ? enemy.stunTimer > 0
-          ? mobDir
-          : attackAnimTimer > 0
-          ? 4 + mobDir
-          : enemy.isMoving
-          ? 8 + mobDir
-          : mobDir
-        : mobDir;
-      const attackDuration = enemy.isBoss ? 0.5 : 0.42;
-      const attackFrameCount = actorStates?.[4 + mobDir]?.length ?? 1;
-      const attackElapsed = Math.max(0, attackDuration - attackAnimTimer);
-      const mobFrameTick = attackAnimTimer > 0
-        ? (attackElapsed / attackDuration) * attackFrameCount
-        : enemy.animPhase;
-      const drewMob = drawCompositeActor(
-        ctx,
-        atlas,
-        enemy.actorId,
-        mobStateIdx,
-        mobFrameTick,
-        px,
-        py,
-        actorScale
-      );
+          if (!drewMob) {
+            ctx.fillStyle = enemy.isBoss ? '#DC2626' : '#991B1B';
+            ctx.beginPath();
+            ctx.arc(px, py - 2, enemy.isBoss ? 12 : 9, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        },
+      });
 
-      if (!drewMob) {
-        ctx.fillStyle = enemy.isBoss ? '#DC2626' : '#991B1B';
-        ctx.beginPath();
-        ctx.arc(px, py - 2, enemy.isBoss ? 12 : 9, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      if (enemy.stunTimer > 0) {
-        ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
-        ctx.fillStyle = '#FBBF24';
-        ctx.textAlign = 'center';
-        ctx.fillText('ОГЛУШЁН', px, py - 28);
-      } else if (enemy.slowTimer > 0) {
-        ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
-        ctx.fillStyle = '#7DD3FC';
-        ctx.textAlign = 'center';
-        ctx.fillText('ЗАМЕДЛЕН', px, py - 27);
-      }
-
-      if (enemy.hp < enemy.maxHp || enemy.isBoss || enemy.aggro) {
-        const bw = enemy.isBoss ? 44 : 28;
-        const bx = px - bw / 2;
-        const by = py - 23;
-        ctx.fillStyle = 'rgba(9, 13, 20, 0.85)';
-        ctx.fillRect(bx - 1, by - 1, bw + 2, 5);
-        const ratio = Math.max(0, enemy.hp / Math.max(1, enemy.maxHp));
-        ctx.fillStyle = enemy.isBoss ? '#F59E0B' : '#EF4444';
-        ctx.fillRect(bx, by, Math.round(bw * ratio), 3);
-
-        if (enemy.isBoss || enemy.aggro) {
-          ctx.font = '600 10px "Plus Jakarta Sans", sans-serif';
-          ctx.fillStyle = enemy.isBoss ? '#FCD34D' : '#F1F5F9';
+      labelOverlays.push(() => {
+        if (enemy.stunTimer > 0) {
+          ctx.font = '700 9px "Plus Jakarta Sans", sans-serif';
+          ctx.fillStyle = '#FBBF24';
           ctx.textAlign = 'center';
-          ctx.fillText(enemy.name, px, by - 4);
+          ctx.fillText('ОГЛУШЁН', px, py - 21);
+        } else if (enemy.slowTimer > 0) {
+          ctx.font = '600 8px "Plus Jakarta Sans", sans-serif';
+          ctx.fillStyle = '#7DD3FC';
+          ctx.textAlign = 'center';
+          ctx.fillText('ЗАМЕДЛЕН', px, py - 20);
         }
-      }
+
+        if (enemy.hp < enemy.maxHp || enemy.isBoss || enemy.aggro) {
+          const bw = enemy.isBoss ? 34 : 22;
+          const bx = px - bw / 2;
+          const by = py - 17;
+          ctx.fillStyle = 'rgba(9, 13, 20, 0.85)';
+          ctx.fillRect(bx - 1, by - 1, bw + 2, 4);
+          const ratio = Math.max(0, enemy.hp / Math.max(1, enemy.maxHp));
+          ctx.fillStyle = enemy.isBoss ? '#F59E0B' : '#EF4444';
+          ctx.fillRect(bx, by, Math.round(bw * ratio), 2.5);
+
+          if (enemy.isBoss || enemy.aggro) {
+            ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+            ctx.fillStyle = enemy.isBoss ? '#FCD34D' : '#F1F5F9';
+            ctx.textAlign = 'center';
+            ctx.fillText(enemy.name, px, by - 3);
+          }
+        }
+      });
     }
 
-    // 7. Companion ally (same verified player atlas, separate team marker).
-    if (state.companion?.hero) {
+    // 7. Companion ally (Rendered only when on the same map as Burhan; fully animated actor 90).
+    if (state.companion?.hero && state.companion.lastMapId === state.currentMapId) {
+      const companionName = state.companion.name;
       const ally = state.companion.hero;
       const ax = Math.round(ally.x * TILE_PX - camX + TILE_PX / 2);
       const ay = Math.round(ally.y * TILE_PX - camY + TILE_PX / 2);
-      ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
-      ctx.beginPath(); ctx.arc(ax, ay, 20, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)'; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(ax, ay, 16, 0, Math.PI * 2); ctx.stroke();
-      const dir = HERO_DIR_OFFSET[ally.dir];
-      const stateIdx = ally.animState === 'WALK' ? 4 + dir : ally.animState === 'ATTACK' ? 12 + dir : dir;
-      drawCompositeActor(ctx, atlas, 34, stateIdx, timeSec * (ally.animState === 'WALK' ? 5 : 2), ax, ay, ACTOR_SCALE * 0.96, false, true);
-      ctx.font = '600 9px "Plus Jakarta Sans", sans-serif'; ctx.textAlign = 'center';
-      ctx.fillStyle = '#7DD3FC'; ctx.fillText(`${state.companion.name} · Ур.${ally.level}`, ax, ay - 24);
-      ctx.fillStyle = 'rgba(9,13,20,0.85)'; ctx.fillRect(ax - 15, ay - 20, 30, 3);
-      ctx.fillStyle = '#38BDF8'; ctx.fillRect(ax - 15, ay - 20, 30 * Math.max(0, ally.hp / Math.max(1, ally.maxHp)), 3);
+
+      depthDrawables.push({
+        sortY: ay + 7,
+        draw: () => {
+          const allyGlow = ctx.createRadialGradient(ax, ay, 2, ax, ay, 38);
+          allyGlow.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
+          allyGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = allyGlow;
+          ctx.beginPath(); ctx.arc(ax, ay, 38, 0, Math.PI * 2); ctx.fill();
+
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+          ctx.beginPath(); ctx.ellipse(ax, ay + 8, 8, 3.2, 0, 0, Math.PI * 2); ctx.fill();
+
+          const dir = HERO_DIR_OFFSET[ally.dir];
+          const allyStates = atlas.actors[90];
+          let allyStateIdx = dir; // 0..3 IDLE
+          let allyFrameTick = timeSec * 2.2;
+          let allyInterpolate = true;
+
+          if (ally.animState === 'CAST' && ally.animTimer > 0) {
+            // Actor 90: 12..15 quick magic cast (6f), 20..23 heavy/ultimate skill strike (9f)
+            allyStateIdx = ally.animVariant === 'SKILL_MAGIC' ? 12 + dir : 20 + dir;
+            const framesCount = allyStates?.[allyStateIdx]?.length || 1;
+            const dur = Math.max(0.15, ally.animDuration || 0.64);
+            const prog = Math.max(0, Math.min(0.999, (dur - ally.animTimer) / dur));
+            allyFrameTick = prog * framesCount;
+            allyInterpolate = false;
+          } else if (ally.animState === 'ATTACK' && ally.animTimer > 0) {
+            // Actor 90: 16..19 full 7-frame sword slash
+            allyStateIdx = 16 + dir;
+            const framesCount = allyStates?.[allyStateIdx]?.length || 1;
+            const dur = Math.max(0.15, ally.animDuration || 0.42);
+            const prog = Math.max(0, Math.min(0.999, (dur - ally.animTimer) / dur));
+            allyFrameTick = prog * framesCount;
+            allyInterpolate = false;
+          } else if (ally.animState === 'HURT' || (ally.hurtTimer > 0 && ally.animTimer <= 0)) {
+            // Actor 90: 8..11 hurt/guard stance
+            allyStateIdx = 8 + dir;
+            allyFrameTick = timeSec * 8;
+            allyInterpolate = false;
+          } else if (ally.animState === 'WALK') {
+            allyStateIdx = 4 + dir;
+            allyFrameTick = timeSec * 7.5;
+          }
+
+          const showAllyAura =
+            ally.titanPowerTimer > 0 ||
+            (ally.regenerationTimer || 0) > 0 ||
+            (ally.animState === 'CAST' && ally.animTimer > 0);
+
+          const drewAlly = drawCompositeActor(
+            ctx,
+            atlas,
+            90, // Distinct appearance: actor 90 (Shadow Champion / Dark Paladin with 24 animation states)
+            allyStateIdx,
+            allyFrameTick,
+            ax,
+            ay,
+            ACTOR_SCALE * 0.98,
+            showAllyAura,
+            allyInterpolate
+          );
+
+          if (!drewAlly) {
+            ctx.fillStyle = '#38BDF8';
+            ctx.fillRect(ax - 8, ay - 12, 16, 20);
+          }
+
+          if (ally.hurtTimer > 0) {
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.3)';
+            ctx.beginPath(); ctx.arc(ax, ay - 3, 12, 0, Math.PI * 2); ctx.fill();
+          }
+        },
+      });
+
+      labelOverlays.push(() => {
+        ctx.font = '700 9px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#7DD3FC';
+        ctx.fillText(`${companionName} · Ур.${ally.level}`, ax, ay - 21);
+
+        const bw = 28;
+        const bx = ax - bw / 2;
+        const by = ay - 16;
+        ctx.fillStyle = 'rgba(9, 13, 20, 0.88)';
+        ctx.fillRect(bx - 1, by - 1, bw + 2, 4);
+        const ratio = Math.max(0, ally.hp / Math.max(1, ally.maxHp));
+        ctx.fillStyle = '#38BDF8';
+        ctx.fillRect(bx, by, Math.round(bw * ratio), 2.5);
+      });
     }
 
-    // 8. Hero Бурхан (verified actor 34 state table):
-    // 0..3 = IDLE (2f), 4..7 = WALK/RUN (4f), 8..11 = GUARD (2f),
-    // 12..15 = SWORD SLASH ATTACK (7f), 16..19 = JUMP SLAM (13f), 20..23 = CAST/THRUST (10-12f)
+    // 8. Hero Бурхан (Fully animated actor 34 with all 28 animation states).
     {
       const { hero } = state;
       const hx = Math.round(hero.x * TILE_PX - camX + TILE_PX / 2);
       const hy = Math.round(hero.y * TILE_PX - camY + TILE_PX / 2);
 
-      const glow = ctx.createRadialGradient(hx, hy, 4, hx, hy, 64);
-      glow.addColorStop(0, 'rgba(251, 191, 36, 0.14)');
-      glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(hx, hy, 64, 0, Math.PI * 2);
-      ctx.fill();
+      depthDrawables.push({
+        sortY: hy + 7,
+        draw: () => {
+          const glow = ctx.createRadialGradient(hx, hy, 3, hx, hy, 44);
+          glow.addColorStop(0, 'rgba(251, 191, 36, 0.14)');
+          glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath(); ctx.arc(hx, hy, 44, 0, Math.PI * 2); ctx.fill();
 
-      if (hero.lightningShieldOn) {
-        ctx.save();
-        const pulse = 0.82 + Math.sin(timeSec * 8) * 0.12;
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([5, 3]);
-        ctx.beginPath();
-        ctx.arc(hx, hy - 3, 20 * pulse, timeSec * 2.4, timeSec * 2.4 + Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        // Small orbiting electric sparks make the toggle state readable at a glance.
-        for (let i = 0; i < 6; i++) {
-          const a = timeSec * 3.2 + i * Math.PI / 3;
-          const sx = hx + Math.cos(a) * (19 + Math.sin(timeSec * 9 + i) * 2);
-          const sy = hy - 3 + Math.sin(a) * 13;
-          ctx.fillStyle = '#BAE6FD';
-          ctx.beginPath();
-          ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        // Lightning arcs jump from the shield to nearby enemies.
-        for (const enemy of state.enemies) {
-          if (enemy.hp <= 0 || Math.hypot(enemy.x - hero.x, enemy.y - hero.y) > 2.1) continue;
-          const ex = enemy.x * TILE_PX - camX + TILE_PX / 2;
-          const ey = enemy.y * TILE_PX - camY + TILE_PX / 2;
-          const dx = ex - hx, dy = ey - hy;
-          const len = Math.hypot(dx, dy) || 1;
-          const nx = -dy / len, ny = dx / len;
-          ctx.strokeStyle = 'rgba(125, 211, 252, 0.78)';
-          ctx.lineWidth = 1.7;
-          ctx.beginPath();
-          ctx.moveTo(hx + dx / len * 17, hy + dy / len * 17);
-          for (let s = 1; s < 5; s++) {
-            const t = s / 5;
-            const jitter = Math.sin(timeSec * 31 + s * 12 + enemy.x) * 5;
-            ctx.lineTo(hx + dx * t + nx * jitter, hy + dy * t + ny * jitter);
+          if (hero.lightningShieldOn) {
+            ctx.save();
+            const pulse = 0.82 + Math.sin(timeSec * 8) * 0.12;
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([4, 2.5]);
+            ctx.beginPath();
+            ctx.arc(hx, hy - 2, 15 * pulse, timeSec * 2.4, timeSec * 2.4 + Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
           }
-          ctx.lineTo(ex, ey - 4);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-      if (hero.titanPowerTimer > 0) {
-        ctx.save();
-        const pulse = 1 + Math.sin(timeSec * 5.5) * 0.08;
-        const aura = ctx.createRadialGradient(hx, hy, 3, hx, hy, 27 * pulse);
-        aura.addColorStop(0, 'rgba(251, 191, 36, 0.22)');
-        aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
-        ctx.fillStyle = aura;
-        ctx.beginPath();
-        ctx.arc(hx, hy, 27 * pulse, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(hx, hy - 3, 17 * pulse, timeSec * 1.8, timeSec * 1.8 + Math.PI * 2);
-        ctx.stroke();
-        for (let i = 0; i < 5; i++) {
-          const a = timeSec * 2.2 + i * Math.PI * 2 / 5;
-          const sx = hx + Math.cos(a) * 22;
-          const sy = hy - 3 + Math.sin(a) * 16;
-          ctx.fillStyle = '#FDE68A';
-          ctx.beginPath();
-          ctx.arc(sx, sy, 2, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
+          if (hero.titanPowerTimer > 0) {
+            ctx.save();
+            const pulse = 1 + Math.sin(timeSec * 5.5) * 0.08;
+            const aura = ctx.createRadialGradient(hx, hy, 2, hx, hy, 20 * pulse);
+            aura.addColorStop(0, 'rgba(251, 191, 36, 0.22)');
+            aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+            ctx.fillStyle = aura;
+            ctx.beginPath(); ctx.arc(hx, hy, 20 * pulse, 0, Math.PI * 2); ctx.fill();
+            ctx.restore();
+          }
 
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
-      ctx.beginPath();
-      ctx.ellipse(hx, hy + 11, 11, 4.5, 0, 0, Math.PI * 2);
-      ctx.fill();
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+          ctx.beginPath(); ctx.ellipse(hx, hy + 8, 8, 3.2, 0, 0, Math.PI * 2); ctx.fill();
 
-      const dirOff = HERO_DIR_OFFSET[hero.dir];
-      let actorStateIdx = dirOff; // 0..3 IDLE
-      let frameTick = timeSec * 1.8;
-      if (hero.animState === 'ATTACK') {
-        actorStateIdx = 12 + dirOff;
-        frameTick = Math.min(6, Math.max(0, ((0.34 - hero.animTimer) / 0.34) * 7));
-      } else if (hero.animState === 'CAST') {
-        actorStateIdx = 20 + dirOff;
-        frameTick = Math.min(9, Math.max(0, ((0.42 - hero.animTimer) / 0.42) * 10));
-      } else if (hero.animState === 'WALK') {
-        actorStateIdx = 4 + dirOff;
-        frameTick = timeSec * 7.5;
-      }
+          const dirOff = HERO_DIR_OFFSET[hero.dir];
+          const heroStates = atlas.actors[34];
+          let actorStateIdx = dirOff; // 0..3 IDLE
+          let frameTick = timeSec * 1.8;
+          let heroInterpolate = true;
 
-      const drewHero = drawCompositeActor(
-        ctx,
-        atlas,
-        34,
-        actorStateIdx,
-        frameTick,
-        hx,
-        hy,
-        ACTOR_SCALE,
-        hero.titanPowerTimer > 0 || hero.lightningShieldOn,
-        true
-      );
+          if (hero.animState === 'CAST' && hero.animTimer > 0) {
+            // Actor 34: 16..19 heavy AoE/leap slam (13f), 20..23 magic spell cast (10-12f), 24..27 ultimate sky-strike (9f)
+            actorStateIdx =
+              hero.animVariant === 'SKILL_HEAVY'
+                ? 16 + dirOff
+                : hero.animVariant === 'SKILL_ULT'
+                ? 24 + dirOff
+                : 20 + dirOff;
+            const framesCount = heroStates?.[actorStateIdx]?.length || 1;
+            const duration = Math.max(0.15, hero.animDuration || 0.64);
+            const progress = Math.max(0, Math.min(0.999, (duration - hero.animTimer) / duration));
+            frameTick = progress * framesCount;
+            heroInterpolate = false;
+          } else if (hero.animState === 'ATTACK' && hero.animTimer > 0) {
+            // Actor 34: 12..15 7-frame sword attack
+            actorStateIdx = 12 + dirOff;
+            const framesCount = heroStates?.[actorStateIdx]?.length || 1;
+            const duration = Math.max(0.15, hero.animDuration || 0.36);
+            const progress = Math.max(0, Math.min(0.999, (duration - hero.animTimer) / duration));
+            frameTick = progress * framesCount;
+            heroInterpolate = false;
+          } else if (hero.animState === 'HURT' || (hero.hurtTimer > 0 && hero.animTimer <= 0)) {
+            // Actor 34: 8..11 hurt/guard stance
+            actorStateIdx = 8 + dirOff;
+            frameTick = timeSec * 8;
+            heroInterpolate = false;
+          } else if (hero.animState === 'WALK') {
+            actorStateIdx = 4 + dirOff;
+            frameTick = timeSec * 7.5;
+          }
 
-      if (!drewHero) {
-        ctx.fillStyle = '#F59E0B';
-        ctx.fillRect(hx - 8, hy - 12, 16, 20);
-      }
+          const showHeroAura =
+            hero.titanPowerTimer > 0 ||
+            hero.lightningShieldOn ||
+            (hero.regenerationTimer || 0) > 0 ||
+            (hero.animState === 'CAST' && hero.animTimer > 0);
 
-      if (hero.hurtTimer > 0) {
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
-        ctx.beginPath();
-        ctx.arc(hx, hy - 3, 13, 0, Math.PI * 2);
-        ctx.fill();
-      }
+          const drewHero = drawCompositeActor(
+            ctx,
+            atlas,
+            34,
+            actorStateIdx,
+            frameTick,
+            hx,
+            hy,
+            ACTOR_SCALE,
+            showHeroAura,
+            heroInterpolate
+          );
+
+          if (!drewHero) {
+            ctx.fillStyle = '#F59E0B';
+            ctx.fillRect(hx - 8, hy - 12, 16, 20);
+          }
+
+          if (hero.hurtTimer > 0) {
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.35)';
+            ctx.beginPath(); ctx.arc(hx, hy - 3, 13, 0, Math.PI * 2); ctx.fill();
+          }
+        },
+      });
+    }
+
+    depthDrawables.sort((a, b) => a.sortY - b.sortY);
+    for (const item of depthDrawables) {
+      item.draw();
+    }
+    for (const drawLabel of labelOverlays) {
+      drawLabel();
     }
 
     // 8. Spell & Slash Effects — procedural Canvas VFX; gameplay values remain untouched.
@@ -854,14 +1020,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.restore();
     }
 
-    // 10. Compact Top-Right Minimap (96px max)
+    // 10. Compact Top-Right Minimap (76px max)
     {
-      const mmMax = 96;
-      const cell = Math.max(1.8, Math.min(3, mmMax / Math.max(map.w, map.h)));
+      const mmMax = 76;
+      const cell = Math.max(1.4, Math.min(2.4, mmMax / Math.max(map.w, map.h)));
       const mmW = Math.round(map.w * cell);
       const mmH = Math.round(map.h * cell);
-      const mmX = W - mmW - 12;
-      const mmY = 12;
+      const mmX = W - mmW - 10;
+      const mmY = 10;
 
       ctx.fillStyle = 'rgba(10, 14, 21, 0.85)';
       ctx.fillRect(mmX - 3, mmY - 3, mmW + 6, mmH + 6);
@@ -894,7 +1060,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       ctx.fillStyle = '#34D399';
       ctx.fillRect(mmX + state.hero.x * cell - 1.5, mmY + state.hero.y * cell - 1.5, 3.5, 3.5);
     }
-  }, [state, atlas, maps, renderTick, viewSize]);
+  }, [state, atlas, maps, renderTick, textureTick, viewSize]);
 
   return (
     <div ref={containerRef} className="w-full h-full relative">

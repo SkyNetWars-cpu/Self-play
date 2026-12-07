@@ -8,8 +8,8 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { computeReachableMask, findNextMapToward, findPathAStarFull, isWalkable } from './pathfinding';
-import { buildRouteNetwork } from './routePlanner';
+import { computeMapHops, computeReachableMask, findPathAStarFull, isWalkable } from './pathfinding';
+import { buildRouteNetwork, PlannedRoute, RouteTarget } from './routePlanner';
 import {
   buyRecommendedSupplies,
   completeCurrentQuest,
@@ -17,6 +17,7 @@ import {
   dirFromDelta,
   equipBestFromInventory,
   pushLog,
+  selectMonstersForMap,
   upgradeAdaptiveSkill,
 } from './rpgEngine';
 
@@ -48,6 +49,11 @@ export interface HumanBotMemory {
   progressGoalTag: string;
   progressBestDistance: number;
   noProgressTimer: number;
+  anchorPos: [number, number];
+  anchorTimer: number;
+  lastPortalAttemptDst: number;
+  portalFailCount: number;
+  committedObjectiveTag: string;
 }
 
 export function createBotMemory(): HumanBotMemory {
@@ -79,10 +85,15 @@ export function createBotMemory(): HumanBotMemory {
     progressGoalTag: '',
     progressBestDistance: Infinity,
     noProgressTimer: 0,
+    anchorPos: [0, 0],
+    anchorTimer: 0,
+    lastPortalAttemptDst: -1,
+    portalFailCount: 0,
+    committedObjectiveTag: '',
   };
 }
 
-function isMoveKey(k: VirtualKey): boolean {
+export function isMoveKey(k: VirtualKey): boolean {
   return k === 'UP' || k === 'DOWN' || k === 'LEFT' || k === 'RIGHT';
 }
 
@@ -93,6 +104,89 @@ function isOppositeMoveKey(a: VirtualKey, b: VirtualKey): boolean {
     (a === 'UP' && b === 'DOWN') ||
     (a === 'DOWN' && b === 'UP')
   );
+}
+
+/**
+ * Corner-aware steering toward a single walkable waypoint tile (tx, ty).
+ * Avoids hitting tile-boundary wall edges when slightly off-center on a corridor.
+ */
+function steerTowardTile(map: MapData, hx: number, hy: number, tx: number, ty: number): VirtualKey | null {
+  const dx = tx - hx;
+  const dy = ty - hy;
+  if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) return null;
+
+  const dirX = Math.sign(dx);
+  const dirY = Math.sign(dy);
+  const xBlockedAhead = Math.abs(dx) >= 0.14 && !isWalkable(map, hx + dirX * 0.52, hy);
+  const yBlockedAhead = Math.abs(dy) >= 0.14 && !isWalkable(map, hx, hy + dirY * 0.52);
+
+  if (xBlockedAhead && !yBlockedAhead && Math.abs(dy) >= 0.08) {
+    return dy > 0 ? 'DOWN' : 'UP';
+  }
+  if (yBlockedAhead && !xBlockedAhead && Math.abs(dx) >= 0.08) {
+    return dx > 0 ? 'RIGHT' : 'LEFT';
+  }
+
+  if (Math.abs(dx) >= 0.14 && Math.abs(dy) >= 0.14) {
+    const canX = isWalkable(map, hx + dirX * 0.24, hy);
+    const canY = isWalkable(map, hx, hy + dirY * 0.24);
+    if (canX && !canY) return dx > 0 ? 'RIGHT' : 'LEFT';
+    if (canY && !canX) return dy > 0 ? 'DOWN' : 'UP';
+  }
+
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? 'RIGHT' : 'LEFT';
+  }
+  return dy >= 0 ? 'DOWN' : 'UP';
+}
+
+/**
+ * O(1) substep path follower run every 35 ms physics tick while moving.
+ * Eliminates corner overshoots caused by holding a single key across 140 ms planner intervals.
+ */
+export function stepCachedPathSteering(
+  state: SimulationState,
+  map: MapData,
+  mem: HumanBotMemory,
+  currentKey: VirtualKey
+): { key: VirtualKey; shouldReplan: boolean } {
+  if (!isMoveKey(currentKey) || mem.escapeTimer > 0) {
+    return { key: currentKey, shouldReplan: false };
+  }
+
+  const { hero } = state;
+
+  // Trigger an immediate planner tick if we entered action range of our cached target
+  if (mem.cachedGoalTag) {
+    const distToGoal = Math.hypot(mem.cachedGoalPos[0] - hero.x, mem.cachedGoalPos[1] - hero.y);
+    if (
+      (mem.cachedGoalTag.startsWith('enemy:') && distToGoal <= 1.52) ||
+      ((mem.cachedGoalTag.startsWith('res:') ||
+        mem.cachedGoalTag.startsWith('drop:') ||
+        mem.cachedGoalTag.startsWith('npc:')) &&
+        distToGoal <= 1.42) ||
+      (mem.cachedGoalTag.startsWith('portal:') && distToGoal <= 1.42)
+    ) {
+      return { key: 'NONE', shouldReplan: true };
+    }
+  }
+
+  const path = mem.cachedPath;
+  if (!path || path.length === 0) {
+    return { key: currentKey, shouldReplan: true };
+  }
+
+  while (path.length > 0 && Math.hypot(path[0][0] - hero.x, path[0][1] - hero.y) < 0.22) {
+    path.shift();
+  }
+
+  if (path.length === 0) {
+    return { key: 'NONE', shouldReplan: true };
+  }
+
+  const [tx, ty] = path[0];
+  const steered = steerTowardTile(map, hero.x, hero.y, tx, ty);
+  return { key: steered || currentKey, shouldReplan: false };
 }
 
 function pickClearEscapeKey(map: MapData, x: number, y: number): VirtualKey {
@@ -130,7 +224,6 @@ function findNearestUnexploredCell(
   const explored = new Set(state.exploredCells[map.id] || []);
   const hx = Math.round(state.hero.x);
   const hy = Math.round(state.hero.y);
-  // Only choose cells in the hero's connected walkable component.
   const reachable = computeReachableMask(map, state.hero.x, state.hero.y);
   let best: [number, number] | null = null;
   let bestDist = Infinity;
@@ -146,15 +239,16 @@ function findNearestUnexploredCell(
       }
     }
   }
-  // A fully revealed map is not a reason for the autonomous player to stop.
-  // Patrol the farthest reachable tile, then choose another after arrival.
   if (!best) {
     let farthest = 4.5;
     for (let y = 1; y < map.h - 1; y++) {
       for (let x = 1; x < map.w - 1; x++) {
         if (reachable[y * map.w + x] !== 1) continue;
         const dist = Math.hypot(x - hx, y - hy);
-        if (dist > farthest) { farthest = dist; best = [x, y]; }
+        if (dist > farthest) {
+          farthest = dist;
+          best = [x, y];
+        }
       }
     }
   }
@@ -177,8 +271,6 @@ function findWalkableRetreatTile(
   let best: [number, number] | null = null;
   let bestScore = -Infinity;
 
-  // Search a compact ring around the hero. Candidate positions must be
-  // reachable, not merely walkable, so the dodge never asks for a wall-crossing.
   for (let dy = -2; dy <= 2; dy++) {
     for (let dx = -2; dx <= 2; dx++) {
       if (dx === 0 && dy === 0) continue;
@@ -197,7 +289,6 @@ function findWalkableRetreatTile(
         ...nearbyThreats.map((enemy) => Math.hypot(hx - enemy.x, hy - enemy.y))
       );
 
-      // Give extra weight to enemies whose next melee attack is close.
       let weightedSafety = 0;
       for (let i = 0; i < nearbyThreats.length; i++) {
         const enemy = nearbyThreats[i];
@@ -389,9 +480,9 @@ export function computeHumanBotAction(
 
   const { hero } = state;
 
-  // Reset navigation cache cleanly when transitioning maps
   if (mem.lastMapId !== state.currentMapId) {
     mem.lastMapId = state.currentMapId;
+    mem.portalLockTimer = 1.6;
     mem.cachedGoalTag = '';
     mem.cachedPath = [];
     mem.exploreGoal = null;
@@ -404,6 +495,11 @@ export function computeHumanBotAction(
     mem.progressGoalTag = '';
     mem.progressBestDistance = Infinity;
     mem.noProgressTimer = 0;
+    mem.anchorPos = [hero.x, hero.y];
+    mem.anchorTimer = 0;
+    mem.lastPortalAttemptDst = -1;
+    mem.portalFailCount = 0;
+    mem.committedObjectiveTag = '';
     mem.unreachableUntil.clear();
   }
 
@@ -435,76 +531,121 @@ export function computeHumanBotAction(
   };
 
   const blacklistTag = (tag: string, duration = 12): void => {
-    mem.unreachableUntil.set(tag, state.elapsedSec + duration);
+    // Keep blacklist short on active combat targets so the hero never skips enemies on the map.
+    const actualDuration = tag.startsWith('enemy:') ? Math.min(duration, 3.0) : duration;
+    mem.unreachableUntil.set(tag, state.elapsedSec + actualDuration);
     if (mem.cachedGoalTag === tag) {
       mem.cachedGoalTag = '';
       mem.cachedPath = [];
     }
   };
 
-  const steerTowardTile = (tx: number, ty: number): VirtualKey | null => {
-    const dx = tx - hero.x;
-    const dy = ty - hero.y;
-    if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) return null;
+  // Single-pass shortest-path network for all entities on the current map.
+  const activeQuest = db.quests[state.activeQuestIdx];
+  const onQuestMap = activeQuest ? activeQuest.targetMap === state.currentMapId : false;
+  const needQuestItems = onQuestMap && state.questItemsFound < state.questItemsNeeded;
 
-    if (Math.abs(dx) >= 0.14 && Math.abs(dy) >= 0.14) {
-      const canX = isWalkable(map, hero.x + Math.sign(dx) * 0.24, hero.y);
-      const canY = isWalkable(map, hero.x, hero.y + Math.sign(dy) * 0.24);
-      if (canX && !canY) return dx > 0 ? 'RIGHT' : 'LEFT';
-      if (canY && !canX) return dy > 0 ? 'DOWN' : 'UP';
-    }
+  const networkTargets: RouteTarget[] = [];
+  for (const e of state.enemies) {
+    if (e.hp <= 0) continue;
+    networkTargets.push({
+      id: `enemy:${e.uid}`,
+      kind: e.isBoss ? 'BOSS' : 'ENEMY',
+      x: e.x,
+      y: e.y,
+      urgency: (e.uid === mem.lastTargetUid ? 8 : 0) + (e.aggro ? 6 : 0),
+    });
+  }
+  for (const r of state.resources) {
+    if (r.collected) continue;
+    networkTargets.push({
+      id: `res:${r.uid}`,
+      kind: r.kind === 'RELIC' && onQuestMap ? 'QUEST_ITEM' : 'RESOURCE',
+      x: r.x,
+      y: r.y,
+    });
+  }
+  for (const d of state.drops) {
+    networkTargets.push({
+      id: `drop:${d.uid}`,
+      kind: 'LOOT',
+      x: d.x,
+      y: d.y,
+      urgency: d.isChest ? 6 : 0,
+    });
+  }
+  for (const n of state.npcs) {
+    networkTargets.push({
+      id: `npc:${n.uid}`,
+      kind: n.role === 'MERCHANT' ? 'MERCHANT' : 'QUEST_NPC',
+      x: n.x,
+      y: n.y,
+    });
+  }
+  for (const p of state.portals) {
+    networkTargets.push({
+      id: `portal:${p.dstMap}`,
+      kind: 'PORTAL',
+      x: p.x,
+      y: p.y,
+    });
+  }
 
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      return dx >= 0 ? 'RIGHT' : 'LEFT';
-    }
-    return dy >= 0 ? 'DOWN' : 'UP';
-  };
+  const allRoutes = buildRouteNetwork(map, hero.x, hero.y, networkTargets);
+  const routeById = new Map<string, PlannedRoute>();
+  for (const r of allRoutes) {
+    routeById.set(r.id, r);
+  }
 
-  const followGoal = (
+  const followRoute = (
     goalTag: string,
     gx: number,
     gy: number,
-    maxSteps = 1200
+    precomputed?: PlannedRoute
   ): { key: VirtualKey; path: [number, number][] } | null => {
     if (isBlacklisted(goalTag)) return null;
 
     const goalChanged = mem.cachedGoalTag !== goalTag;
     const targetDrifted = Math.hypot(gx - mem.cachedGoalPos[0], gy - mem.cachedGoalPos[1]) >= 1.4;
+    const isDynamicTarget =
+      goalTag.startsWith('enemy:') || goalTag.startsWith('dodge:') || goalTag === 'kite';
 
-    if (goalChanged || mem.cachedPath.length === 0 || targetDrifted || mem.repathTimer <= 0) {
-      const kind = goalTag.startsWith('enemy:') ? 'ENEMY'
-        : goalTag.startsWith('npc:') ? (state.npcs.find(n => `npc:${n.uid}` === goalTag)?.role === 'MERCHANT' ? 'MERCHANT' : 'QUEST_NPC')
-        : goalTag.startsWith('drop:') ? 'LOOT'
-        : goalTag.startsWith('res:') ? 'RESOURCE'
-        : goalTag.startsWith('portal:') ? 'PORTAL'
-        : goalTag === 'kite' || goalTag.startsWith('dodge:') ? 'DANGER'
-        : 'EXPLORE';
-      const route = buildRouteNetwork(map, hero.x, hero.y, [{
-        id: goalTag, kind, x: gx, y: gy,
-        urgency: kind === 'DANGER' ? 24 : 0,
-      }])[0];
+    if (goalChanged || mem.cachedPath.length === 0 || targetDrifted || (isDynamicTarget && mem.repathTimer <= 0)) {
+      const route =
+        precomputed ||
+        routeById.get(goalTag) ||
+        buildRouteNetwork(map, hero.x, hero.y, [
+          {
+            id: goalTag,
+            kind: goalTag === 'kite' || goalTag.startsWith('dodge:') ? 'DANGER' : 'EXPLORE',
+            x: gx,
+            y: gy,
+            urgency: goalTag === 'kite' || goalTag.startsWith('dodge:') ? 24 : 0,
+          },
+        ])[0];
+
       if (!route) {
-        blacklistTag(goalTag, 12);
+        blacklistTag(goalTag, 10);
         return null;
       }
       mem.cachedGoalTag = goalTag;
       mem.cachedGoalPos = [gx, gy];
-      mem.cachedPath = route.path;
-      mem.repathTimer = 0.45;
+      mem.cachedPath = [...route.path];
+      mem.repathTimer = isDynamicTarget ? 0.36 : 1.5;
     }
 
     const path = mem.cachedPath;
-    while (path.length > 0 && Math.hypot(path[0][0] - hero.x, path[0][1] - hero.y) < 0.24) {
+    while (path.length > 0 && Math.hypot(path[0][0] - hero.x, path[0][1] - hero.y) < 0.22) {
       path.shift();
     }
 
     if (path.length === 0) {
-      const key = steerTowardTile(gx, gy);
+      const key = steerTowardTile(map, hero.x, hero.y, gx, gy);
       return key ? { key, path: [[gx, gy]] } : null;
     }
 
     const [tx, ty] = path[0];
-    const key = steerTowardTile(tx, ty);
+    const key = steerTowardTile(map, hero.x, hero.y, tx, ty);
     if (!key) return null;
     return { key, path };
   };
@@ -520,26 +661,24 @@ export function computeHumanBotAction(
     let finalKey = key;
 
     if (isMoveKey(finalKey)) {
-      // Detect circling/oscillation: position can change while distance to the
-      // actual destination does not. The old displacement-only watchdog missed it.
       if (path.length > 0 && goalTag) {
-        const targetDistance = Math.hypot(
-          mem.cachedGoalPos[0] - hero.x,
-          mem.cachedGoalPos[1] - hero.y
-        );
+        // Measure progress along the BFS path (never Euclidean distance, which increases when walking around walls!)
+        const pathHeadDist = Math.hypot(path[0][0] - hero.x, path[0][1] - hero.y);
+        const targetDistance = Math.max(0, path.length - 1) + pathHeadDist;
         if (mem.progressGoalTag !== goalTag) {
           mem.progressGoalTag = goalTag;
           mem.progressBestDistance = targetDistance;
           mem.noProgressTimer = 0;
-        } else if (targetDistance < mem.progressBestDistance - 0.05) {
+        } else if (targetDistance < mem.progressBestDistance - 0.1) {
           mem.progressBestDistance = targetDistance;
           mem.noProgressTimer = 0;
         } else {
           mem.noProgressTimer += dt;
         }
 
-        if (mem.noProgressTimer >= 1.35) {
-          blacklistTag(goalTag, 10);
+        if (mem.noProgressTimer >= 2.2) {
+          blacklistTag(goalTag, 8);
+          if (mem.committedObjectiveTag === goalTag) mem.committedObjectiveTag = '';
           mem.progressGoalTag = '';
           mem.progressBestDistance = Infinity;
           mem.noProgressTimer = 0;
@@ -549,7 +688,7 @@ export function computeHumanBotAction(
           mem.reversalCount = 0;
           const escape = pickClearEscapeKey(map, hero.x, hero.y);
           if (escape !== 'NONE') {
-            mem.escapeTimer = 0.24;
+            mem.escapeTimer = 0.22;
             mem.escapeKey = escape;
             finalKey = escape;
           } else {
@@ -572,10 +711,11 @@ export function computeHumanBotAction(
       mem.reversalWindowTimer = 0.85;
       mem.moveIntentTime += dt;
 
-      if (mem.moveIntentTime >= 0.65 || mem.reversalCount >= 3) {
+      if (mem.moveIntentTime >= 0.85 || mem.reversalCount >= 5) {
         const moved = Math.hypot(hero.x - mem.progressOrigin[0], hero.y - mem.progressOrigin[1]);
-        if (moved < 0.24 || mem.reversalCount >= 3) {
-          if (goalTag) blacklistTag(goalTag, 10);
+        if (moved < 0.18 || mem.reversalCount >= 5) {
+          if (goalTag) blacklistTag(goalTag, 8);
+          if (mem.committedObjectiveTag === goalTag) mem.committedObjectiveTag = '';
           mem.exploreGoal = null;
           mem.kiteUntil = 0;
           mem.moveIntentTime = 0;
@@ -594,6 +734,37 @@ export function computeHumanBotAction(
           mem.progressOrigin = [hero.x, hero.y];
         }
       }
+
+      // Global anti-oscillation watchdog: catches ping-ponging across alternating goal tags
+      const anchorDist = Math.hypot(hero.x - mem.anchorPos[0], hero.y - mem.anchorPos[1]);
+      if (anchorDist < 1.65) {
+        mem.anchorTimer += dt;
+      } else {
+        mem.anchorPos = [hero.x, hero.y];
+        mem.anchorTimer = 0;
+      }
+
+      if (mem.anchorTimer >= 2.6) {
+        if (goalTag) blacklistTag(goalTag, 6);
+        if (mem.lastGoalTag && mem.lastGoalTag !== goalTag) blacklistTag(mem.lastGoalTag, 6);
+        mem.cachedGoalTag = '';
+        mem.cachedPath = [];
+        mem.committedObjectiveTag = '';
+        mem.exploreGoal = null;
+        mem.anchorTimer = 0;
+        mem.anchorPos = [hero.x, hero.y];
+        mem.progressGoalTag = '';
+        mem.progressBestDistance = Infinity;
+        mem.noProgressTimer = 0;
+        mem.moveIntentTime = 0;
+        mem.reversalCount = 0;
+        const esc = pickClearEscapeKey(map, hero.x, hero.y);
+        if (esc !== 'NONE') {
+          mem.escapeTimer = 0.28;
+          mem.escapeKey = esc;
+          finalKey = esc;
+        }
+      }
     } else {
       mem.moveIntentTime = 0;
       mem.reversalCount = 0;
@@ -601,6 +772,21 @@ export function computeHumanBotAction(
       mem.progressGoalTag = '';
       mem.progressBestDistance = Infinity;
       mem.noProgressTimer = 0;
+      if (finalKey !== 'NONE') {
+        mem.anchorPos = [hero.x, hero.y];
+        mem.anchorTimer = 0;
+      }
+    }
+
+    if (
+      goalTag &&
+      (goalTag.startsWith('res:') ||
+        goalTag.startsWith('drop:') ||
+        goalTag.startsWith('npc:') ||
+        goalTag.startsWith('enemy:') ||
+        goalTag.startsWith('portal:'))
+    ) {
+      mem.committedObjectiveTag = goalTag;
     }
 
     mem.lastState = botState;
@@ -612,21 +798,29 @@ export function computeHumanBotAction(
     return finalKey;
   };
 
-  const aliveEnemies = state.enemies
-    .filter((e) => e.hp > 0 && !isBlacklisted(`enemy:${e.uid}`))
-    .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
-  const closestEnemy = aliveEnemies[0] || null;
-  const previousTarget = aliveEnemies.find((e) => e.uid === mem.lastTargetUid) || null;
+  // Use true shortest-path reachability from buildRouteNetwork for enemies!
+  const allLivingEnemies = state.enemies.filter((e) => e.hp > 0);
+  const reachableEnemies = allLivingEnemies
+    .filter((e) => routeById.has(`enemy:${e.uid}`))
+    .sort((a, b) => {
+      const ra = routeById.get(`enemy:${a.uid}`)!;
+      const rb = routeById.get(`enemy:${b.uid}`)!;
+      const aBlack = isBlacklisted(`enemy:${a.uid}`) ? 1 : 0;
+      const bBlack = isBlacklisted(`enemy:${b.uid}`) ? 1 : 0;
+      if (aBlack !== bBlack) return aBlack - bBlack;
+      return ra.distance - rb.distance;
+    });
+
+  const closestEnemy = reachableEnemies[0] || null;
+  const previousTarget = reachableEnemies.find((e) => e.uid === mem.lastTargetUid && !isBlacklisted(`enemy:${e.uid}`)) || null;
   const closestDist = closestEnemy ? Math.hypot(closestEnemy.x - hero.x, closestEnemy.y - hero.y) : Infinity;
   const previousTargetDist = previousTarget ? Math.hypot(previousTarget.x - hero.x, previousTarget.y - hero.y) : Infinity;
-  // Keep attacking the same living target unless another enemy is clearly closer.
-  // This prevents rapid target switching when two mobs are side by side.
   const nearestEnemy =
-    previousTarget && previousTargetDist <= closestDist + 0.75
+    previousTarget && previousTargetDist <= closestDist + 0.85
       ? previousTarget
       : closestEnemy;
   const nearestDist = nearestEnemy ? Math.hypot(nearestEnemy.x - hero.x, nearestEnemy.y - hero.y) : Infinity;
-  const nearbyPack = aliveEnemies.filter((e) => Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.0);
+  const nearbyPack = reachableEnemies.filter((e) => Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.0);
   const hasBossNearby = nearbyPack.some((e) => e.isBoss);
 
   const { tactic, reason } = selectAdaptiveTactic(state, db, nearbyPack.length, hasBossNearby);
@@ -636,9 +830,8 @@ export function computeHumanBotAction(
   const hpRatio = hero.hp / Math.max(1, hero.maxHp);
   const mpRatio = hero.mp / Math.max(1, hero.maxMp);
 
-  // Heal before the hero enters the lethal range; one potion restores roughly 40% max HP.
-  const hpThreshold = tactic === 'CAUTIOUS' ? 0.72 : tactic === 'BERSERK' ? 0.50 : 0.62;
-  const kiteThreshold = tactic === 'CAUTIOUS' ? 0.34 : 0.22;
+  const hpThreshold = tactic === 'CAUTIOUS' ? 0.76 : tactic === 'BERSERK' ? 0.58 : 0.70;
+  const kiteThreshold = tactic === 'CAUTIOUS' ? 0.40 : 0.28;
 
   // 1. SURVIVAL: HP Potion
   if (hpRatio < hpThreshold && hero.potionCooldown <= 0 && countPotions(hero, db, 'HP') > 0) {
@@ -650,15 +843,10 @@ export function computeHumanBotAction(
     );
   }
 
-  // 1b. THREAT-AWARE DODGE.
-  // Enemies strike as soon as they are in melee range and their cooldown expires.
-  // Start moving earlier, and score escape cells against the whole nearby pack.
-  const incomingThreats = state.enemies
-    .filter((enemy) => enemy.hp > 0)
+  // 1b. THREAT-AWARE DODGE
+  const incomingThreats = allLivingEnemies
     .filter((enemy) => {
       const distance = Math.hypot(enemy.x - hero.x, enemy.y - hero.y);
-      // Anticipate an incoming strike. Waiting until cooldown reaches zero
-      // is too late because the enemy attacks later in the same simulation step.
       return distance <= 2.25 && enemy.attackCooldown <= 0.58;
     })
     .sort((a, b) => {
@@ -674,9 +862,7 @@ export function computeHumanBotAction(
     const dodgeTile = findWalkableRetreatTile(map, hero.x, hero.y, incomingThreats);
     const threatTag = incomingThreats.slice(0, 3).map((enemy) => enemy.uid).sort().join(':');
     const goalTag = `dodge:${threatTag}`;
-    const dodgeStep = dodgeTile
-      ? followGoal(goalTag, dodgeTile[0], dodgeTile[1], 180)
-      : null;
+    const dodgeStep = dodgeTile ? followRoute(goalTag, dodgeTile[0], dodgeTile[1]) : null;
     if (dodgeStep) {
       mem.escapeTimer = Math.max(mem.escapeTimer, 0.24);
       mem.escapeKey = dodgeStep.key;
@@ -691,8 +877,6 @@ export function computeHumanBotAction(
       );
     }
 
-    // If pathfinding cannot find a retreat tile (for example, in a narrow room),
-    // make a short collision-checked escape attempt instead of standing still.
     const emergencyKey = pickClearEscapeKey(map, hero.x, hero.y);
     if (emergencyKey !== 'NONE') {
       mem.escapeTimer = Math.max(mem.escapeTimer, 0.18);
@@ -709,7 +893,7 @@ export function computeHumanBotAction(
     }
   }
 
-  // 2. SURVIVAL: Hysteresis-locked walkable Kite Retreat
+  // 2. SURVIVAL: Kite Retreat
   if (nearestEnemy && nearestDist < 2.0 && hpRatio < kiteThreshold && hero.potionCooldown > 0) {
     mem.kiteUntil = state.elapsedSec + 1.25;
   }
@@ -723,7 +907,7 @@ export function computeHumanBotAction(
   ) {
     const safeTile = findWalkableRetreatTile(map, hero.x, hero.y, [nearestEnemy]);
     if (safeTile) {
-      const step = followGoal('kite', safeTile[0], safeTile[1], 120);
+      const step = followRoute('kite', safeTile[0], safeTile[1]);
       if (step) {
         return commitAction(
           'KITE_RETREAT',
@@ -749,20 +933,20 @@ export function computeHumanBotAction(
   }
 
   // 4. GEAR / RUNES / SKILLS ADAPTATION
-  if (nearestDist > 4.0 && state.elapsedSec - mem.lastGearCheckSec > 2.0) {
+  if (nearestDist > 1.85 && state.elapsedSec - mem.lastGearCheckSec > 1.5) {
     mem.lastGearCheckSec = state.elapsedSec;
-    if (hero.skillPoints > 0 && upgradeAdaptiveSkill(state, db, tactic)) {
-      mem.humanPauseTimer = 0.2;
+    if (hero.skillPoints > 0 && upgradeAdaptiveSkill(state, db, tactic, hero)) {
+      mem.humanPauseTimer = 0.16;
       return commitAction('MANAGE_GEAR', 'Вкладываю очко навыков под текущую тактику', 'Навыки', 'NONE');
     }
-    if (equipBestFromInventory(state, db)) {
-      mem.humanPauseTimer = 0.18;
-      return commitAction('MANAGE_GEAR', 'Оцениваю трофеи — надеваю лучшее снаряжение и руны', 'Инвентарь', 'NONE');
+    if (equipBestFromInventory(state, db, hero)) {
+      mem.humanPauseTimer = 0.16;
+      return commitAction('MANAGE_GEAR', 'Оцениваю трофеи — надеваю лучшее снаряжение и поглощаю лишние руны', 'Инвентарь', 'NONE');
     }
   }
 
   // 5. QUEST NPC INTERACTION
-  const questNpc = state.npcs.find((n) => n.role === 'QUEST' && !isBlacklisted(`npc:${n.uid}`));
+  const questNpc = state.npcs.find((n) => n.role === 'QUEST' && routeById.has(`npc:${n.uid}`) && !isBlacklisted(`npc:${n.uid}`));
   if (questNpc && (!state.questAccepted || state.questTurnInReady)) {
     const dNpc = Math.hypot(questNpc.x - hero.x, questNpc.y - hero.y);
     if (dNpc <= 1.7) {
@@ -774,7 +958,7 @@ export function computeHumanBotAction(
         'INTERACT'
       );
     }
-    const step = followGoal(`npc:${questNpc.uid}`, questNpc.x, questNpc.y);
+    const step = followRoute(`npc:${questNpc.uid}`, questNpc.x, questNpc.y, routeById.get(`npc:${questNpc.uid}`));
     if (step) {
       return commitAction(
         'QUEST_TALK',
@@ -787,7 +971,6 @@ export function computeHumanBotAction(
     }
   }
 
-  // Messenger turn-in when quest is complete far from a hub NPC
   if (state.questTurnInReady && !questNpc) {
     mem.questWaitTimer += dt;
     if (mem.questWaitTimer > 10) {
@@ -800,82 +983,158 @@ export function computeHumanBotAction(
     mem.questWaitTimer = 0;
   }
 
-  // 6. HARVESTING HERBS / QUEST RELICS / RUNE SHRINES
-  const activeQuest = db.quests[state.activeQuestIdx];
-  const onQuestMap = activeQuest ? activeQuest.targetMap === state.currentMapId : false;
-  const needQuestItems = onQuestMap && state.questItemsFound < state.questItemsNeeded;
+  const activeObjTag =
+    mem.committedObjectiveTag &&
+    routeById.has(mem.committedObjectiveTag) &&
+    !isBlacklisted(mem.committedObjectiveTag)
+      ? mem.committedObjectiveTag
+      : mem.cachedGoalTag;
 
+  const committedToEnemy = Boolean(
+    nearestEnemy &&
+      activeObjTag === `enemy:${nearestEnemy.uid}` &&
+      routeById.has(activeObjTag)
+  );
+  const committedToPortal = Boolean(
+    activeObjTag.startsWith('portal:') &&
+      routeById.has(activeObjTag) &&
+      (!nearestEnemy || nearestDist > 2.4)
+  );
+  const committedToPickup = Boolean(
+    (activeObjTag.startsWith('res:') || activeObjTag.startsWith('drop:')) &&
+      routeById.has(activeObjTag) &&
+      !isBlacklisted(activeObjTag)
+  );
+
+  // 6 & 7. UNIFIED NEAREST RESOURCE / CHEST / LOOT PICKUP (with commitment lock & mob priority)
   const activeResources = state.resources
-    .filter((r) => !r.collected && !isBlacklisted(`res:${r.uid}`))
-    // While quest trophies are missing, ignore optional herbs and shrines.
+    .filter((r) => !r.collected && routeById.has(`res:${r.uid}`) && !isBlacklisted(`res:${r.uid}`))
     .filter((r) => !needQuestItems || r.kind === 'RELIC')
-    .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y));
-  const nearestRes = activeResources[0];
-  const resEnemyClearDist = needQuestItems ? 2.6 : 10.5;
-  if (nearestRes && (!nearestEnemy || nearestDist > resEnemyClearDist)) {
-    const dRes = Math.hypot(nearestRes.x - hero.x, nearestRes.y - hero.y);
-    if (dRes <= 1.4) {
-      mem.humanPauseTimer = 0.16;
-      return commitAction('HARVEST_RESOURCE', `Собираю: ${nearestRes.label}`, nearestRes.label, 'INTERACT');
+    .sort((a, b) => routeById.get(`res:${a.uid}`)!.distance - routeById.get(`res:${b.uid}`)!.distance);
+  const nearestRes = activeResources[0] || null;
+  const nearestResRouteDist = nearestRes ? routeById.get(`res:${nearestRes.uid}`)!.distance : Infinity;
+
+  const nearestDrop = [...state.drops]
+    .filter((d) => routeById.has(`drop:${d.uid}`) && !isBlacklisted(`drop:${d.uid}`))
+    .sort((a, b) => routeById.get(`drop:${a.uid}`)!.distance - routeById.get(`drop:${b.uid}`)!.distance)[0] || null;
+  const nearestDropRouteDist = nearestDrop ? routeById.get(`drop:${nearestDrop.uid}`)!.distance : Infinity;
+
+  const nearestEnemyPathDist = nearestEnemy ? routeById.get(`enemy:${nearestEnemy.uid}`)?.distance ?? nearestDist : Infinity;
+
+  // Pick between committed pickup, closer pickup, or clearing mobs first so the hero never ping-pongs
+  type PickupCandidate =
+    | { kind: 'RES'; tag: string; res: typeof activeResources[number]; routeDist: number; directDist: number }
+    | { kind: 'DROP'; tag: string; drop: NonNullable<typeof nearestDrop>; routeDist: number; directDist: number };
+
+  const pickupCandidates: PickupCandidate[] = [];
+  if (nearestRes) {
+    pickupCandidates.push({
+      kind: 'RES',
+      tag: `res:${nearestRes.uid}`,
+      res: nearestRes,
+      routeDist: nearestResRouteDist,
+      directDist: Math.hypot(nearestRes.x - hero.x, nearestRes.y - hero.y),
+    });
+  }
+  if (nearestDrop) {
+    pickupCandidates.push({
+      kind: 'DROP',
+      tag: `drop:${nearestDrop.uid}`,
+      drop: nearestDrop,
+      routeDist: nearestDropRouteDist,
+      directDist: Math.hypot(nearestDrop.x - hero.x, nearestDrop.y - hero.y),
+    });
+  }
+
+  let chosenPickup: PickupCandidate | null = null;
+  if (pickupCandidates.length > 0 && !committedToPortal) {
+    const committedCandidate = committedToPickup
+      ? pickupCandidates.find((c) => c.tag === activeObjTag) || null
+      : null;
+    if (committedCandidate) {
+      chosenPickup = committedCandidate;
+    } else {
+      pickupCandidates.sort((a, b) => {
+        const aQuest = a.kind === 'RES' && a.res.kind === 'RELIC' && needQuestItems ? -6 : 0;
+        const bQuest = b.kind === 'RES' && b.res.kind === 'RELIC' && needQuestItems ? -6 : 0;
+        return a.routeDist + aQuest - (b.routeDist + bQuest);
+      });
+      chosenPickup = pickupCandidates[0];
     }
-    if (needQuestItems || dRes < 20) {
-      const tag = `res:${nearestRes.uid}`;
-      const step = followGoal(tag, nearestRes.x, nearestRes.y, 1200);
-      if (step) {
-        return commitAction('HARVEST_RESOURCE', `Направляюсь к: ${nearestRes.label}`, nearestRes.label, step.key, step.path, tag);
+  }
+
+  if (chosenPickup) {
+    const isUrgentQuestRelic =
+      chosenPickup.kind === 'RES' && chosenPickup.res.kind === 'RELIC' && needQuestItems;
+    const isRightHere = chosenPickup.directDist <= 1.48;
+    const isCloseOrMapCleared =
+      reachableEnemies.length === 0 ||
+      isUrgentQuestRelic ||
+      chosenPickup.routeDist <= 6 ||
+      chosenPickup.routeDist <= nearestEnemyPathDist - 1;
+    const minEnemyClear =
+      chosenPickup.tag === activeObjTag ? 2.6 : isUrgentQuestRelic ? 2.6 : 5.2;
+
+    if (
+      isRightHere ||
+      (isCloseOrMapCleared &&
+        (!nearestEnemy || nearestDist > minEnemyClear) &&
+        !(committedToEnemy && nearestDist <= 5.5))
+    ) {
+      if (chosenPickup.kind === 'RES') {
+        const targetRes = chosenPickup.res;
+        if (chosenPickup.directDist <= 1.48) {
+          mem.humanPauseTimer = 0.16;
+          return commitAction('HARVEST_RESOURCE', `Собираю: ${targetRes.label}`, targetRes.label, 'INTERACT');
+        }
+        const step = followRoute(chosenPickup.tag, targetRes.x, targetRes.y, routeById.get(chosenPickup.tag));
+        if (step) {
+          return commitAction('HARVEST_RESOURCE', `Направляюсь к: ${targetRes.label}`, targetRes.label, step.key, step.path, chosenPickup.tag);
+        }
+      } else {
+        const targetDrop = chosenPickup.drop;
+        if (chosenPickup.directDist <= 1.48) {
+          mem.humanPauseTimer = 0.14;
+          return commitAction(
+            'COLLECT_LOOT',
+            targetDrop.isChest ? 'Открываю сундук с сокровищами' : 'Подбираю трофей',
+            targetDrop.isChest ? 'Сундук' : 'Трофей',
+            'INTERACT'
+          );
+        }
+        const step = followRoute(chosenPickup.tag, targetDrop.x, targetDrop.y, routeById.get(chosenPickup.tag));
+        if (step) {
+          return commitAction(
+            'COLLECT_LOOT',
+            targetDrop.isChest ? 'Иду к сундуку' : 'Иду за выпавшей добычей',
+            targetDrop.isChest ? 'Сундук' : 'Добыча',
+            step.key,
+            step.path,
+            chosenPickup.tag
+          );
+        }
       }
     }
   }
 
-  // 7. LOOT & TREASURE CHESTS
-  const nearestDrop = [...state.drops]
-    .filter((d) => !isBlacklisted(`drop:${d.uid}`))
-    .sort((a, b) => Math.hypot(a.x - hero.x, a.y - hero.y) - Math.hypot(b.x - hero.x, b.y - hero.y))[0];
-  const dropEnemyClearDist = mem.cachedGoalTag.startsWith('drop:') ? 2.2 : 10.5;
-  if (
-    nearestDrop &&
-    Math.hypot(nearestDrop.x - hero.x, nearestDrop.y - hero.y) <= 10.0 &&
-    (!nearestEnemy || nearestDist > dropEnemyClearDist)
-  ) {
-    const dDrop = Math.hypot(nearestDrop.x - hero.x, nearestDrop.y - hero.y);
-    if (dDrop <= 1.4) {
-      mem.humanPauseTimer = 0.14;
-      return commitAction(
-        'COLLECT_LOOT',
-        nearestDrop.isChest ? 'Открываю сундук с сокровищами' : 'Подбираю трофей',
-        nearestDrop.isChest ? 'Сундук' : 'Трофей',
-        'INTERACT'
-      );
-    }
-    const tag = `drop:${nearestDrop.uid}`;
-    const step = followGoal(tag, nearestDrop.x, nearestDrop.y, 900);
-    if (step) {
-      return commitAction(
-        'COLLECT_LOOT',
-        nearestDrop.isChest ? 'Иду к сундуку' : 'Иду за выпавшей добычей',
-        nearestDrop.isChest ? 'Сундук' : 'Добыча',
-        step.key,
-        step.path,
-        tag
-      );
-    }
-  }
-
   // 8. MERCHANT SHOPPING
-  const merchantNpc = state.npcs.find((n) => n.role === 'MERCHANT' && !isBlacklisted(`npc:${n.uid}`));
+  const merchantNpc = state.npcs.find((n) => n.role === 'MERCHANT' && routeById.has(`npc:${n.uid}`) && !isBlacklisted(`npc:${n.uid}`));
   const needSupplies = countPotions(hero, db, 'HP') < 4 || countPotions(hero, db, 'MP') < 2;
+  const shopEnemyClearDist = activeObjTag.startsWith('npc:') ? 3.6 : 8.5;
   if (
     merchantNpc &&
+    !committedToPortal &&
     (needSupplies || hero.inventory.length > 10) &&
-    (!nearestEnemy || nearestDist > 11.5) &&
+    (!nearestEnemy || nearestDist > shopEnemyClearDist) &&
+    !(committedToEnemy && nearestDist <= 8.5) &&
     hero.gold >= 80 &&
     state.elapsedSec - mem.lastShopVisitSec > 18
   ) {
     const dMerch = Math.hypot(merchantNpc.x - hero.x, merchantNpc.y - hero.y);
-    if (dMerch <= 1.8) {
+    if (dMerch <= 1.85) {
       mem.lastShopVisitSec = state.elapsedSec;
-      buyRecommendedSupplies(state, db);
-      mem.humanPauseTimer = 0.35;
+      buyRecommendedSupplies(state, db, hero);
+      mem.humanPauseTimer = 0.3;
       return commitAction(
         'SHOPPING',
         'Торгую с купцом: продаю лишнее, беру зелья и экипировку',
@@ -884,16 +1143,14 @@ export function computeHumanBotAction(
       );
     }
     const tag = `npc:${merchantNpc.uid}`;
-    const step = followGoal(tag, merchantNpc.x, merchantNpc.y);
+    const step = followRoute(tag, merchantNpc.x, merchantNpc.y, routeById.get(tag));
     if (step) {
       return commitAction('SHOPPING', 'Захожу к торговцу за припасами', merchantNpc.name, step.key, step.path, tag);
     }
   }
 
-  // 9. COMBAT
-  const engageRadius = tactic === 'BERSERK' ? 14 : tactic === 'CAUTIOUS' ? 9.0 : 11.5;
-
-  if (nearestEnemy && (nearestDist <= engageRadius || onQuestMap)) {
+  // 9. COMBAT (path-aware across the whole reachable map — no blind spot!)
+  if (nearestEnemy && !committedToPortal) {
     if (mem.lastTargetUid !== nearestEnemy.uid) {
       mem.lastTargetUid = nearestEnemy.uid;
       mem.cachedPath = [];
@@ -931,11 +1188,11 @@ export function computeHumanBotAction(
     }
 
     const tag = `enemy:${nearestEnemy.uid}`;
-    const step = followGoal(tag, nearestEnemy.x, nearestEnemy.y, 1200);
+    const step = followRoute(tag, nearestEnemy.x, nearestEnemy.y, routeById.get(tag));
     if (step) {
       return commitAction(
         'ENGAGE_ENEMY',
-        `Сближаюсь с целью «${nearestEnemy.name}»`,
+        `Иду к противнику «${nearestEnemy.name}»`,
         nearestEnemy.name,
         step.key,
         step.path,
@@ -944,79 +1201,170 @@ export function computeHumanBotAction(
     }
   }
 
-  // 10. SEQUENTIAL WORLD TOUR
-  // Visit every playable map in ascending map-id order. If the next map is
-  // not directly connected, use the shortest portal route through visited maps.
-  const playableUnvisitedMaps = maps
-    .filter((candidate) =>
+  // 10. QUEST TRAVEL & FORWARD-FIRST WORLD EXPLORATION
+  const QUEST_HUB_IDS = new Set([1, 3, 6, 10, 16, 20, 30]);
+  const isPlayableMap = (candidate: MapData | undefined): candidate is MapData =>
+    Boolean(
       candidate &&
-      candidate.id >= 1 &&
-      candidate.walk?.some((row) => row.some((tile) => tile === 1)) &&
-      !state.visitedMaps.includes(candidate.id)
-    )
-    .sort((a, b) => a.id - b.id);
-  const nextUnvisitedMap = playableUnvisitedMaps.find(
-    (candidate) => findNextMapToward(maps, state.currentMapId, candidate.id) !== null
-  );
-  const validPortals = state.portals.filter((p) => !isBlacklisted(`portal:${p.dstMap}`));
-  let targetPortal: PortalPoint | null = null;
+        candidate.id >= 1 &&
+        candidate.walk?.some((row) => row.some((tile) => tile === 1))
+    );
 
-  // A completed quest is still reported to the hub before the tour continues.
-  if (state.questTurnInReady && !questNpc && mem.portalLockTimer <= 0) {
-    const hopHome = findNextMapToward(maps, state.currentMapId, 1);
-    if (hopHome !== null) {
-      targetPortal = validPortals.find((p) => p.dstMap === hopHome) || null;
-    }
-  } else if (
-    nextUnvisitedMap &&
-    aliveEnemies.length === 0 &&
-    state.mapClearTimeSec > 4.0 &&
-    mem.portalLockTimer <= 0
-  ) {
-    const nextHop = findNextMapToward(maps, state.currentMapId, nextUnvisitedMap.id);
-    if (nextHop !== null) {
-      targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
-    }
-  } else if (
-    !nextUnvisitedMap &&
-    activeQuest &&
-    activeQuest.targetMap !== state.currentMapId &&
-    mem.portalLockTimer <= 0
-  ) {
-    const nextHop = findNextMapToward(maps, state.currentMapId, activeQuest.targetMap);
-    if (nextHop !== null) {
-      targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
+  // Estimate combat difficulty for any candidate map so hero never blindly steps into
+  // high-tier waypoint teleports (e.g. Map 20/30 at Lv 12) that instantly kill & bounce back to Map 1.
+  const evaluateMapThreat = (mapId: number): { safe: boolean; threatRatio: number; avgAtk: number } => {
+    const pool = selectMonstersForMap(mapId, db);
+    const regulars = pool.filter((m) => !m.isBoss);
+    const sample = regulars.length > 0 ? regulars : pool;
+    if (sample.length === 0) return { safe: true, threatRatio: 0.1, avgAtk: 10 };
+    const scale = 1 + Math.max(0, mapId - 1) * 0.03;
+    const avgHp = sample.reduce((acc, m) => acc + m.hp * scale, 0) / sample.length;
+    const avgAtk = sample.reduce((acc, m) => acc + m.atk * scale, 0) / sample.length;
+    const dmgPerHit = Math.max(2, avgAtk - hero.def * 0.55);
+    const hitsToDie = hero.maxHp / dmgPerHit;
+    const hitsToKill = avgHp / Math.max(6, hero.atk * 1.45);
+    const safe = hitsToDie >= 2.6 && hitsToKill <= 26;
+    const threatRatio = hitsToKill / Math.max(0.5, hitsToDie);
+    return { safe, threatRatio, avgAtk };
+  };
+
+  const validPortals = state.portals.filter(
+    (p) => routeById.has(`portal:${p.dstMap}`) && !isBlacklisted(`portal:${p.dstMap}`)
+  );
+  const allowedFirstHops = new Set(validPortals.map((p) => p.dstMap));
+  const mapHops = computeMapHops(maps, state.currentMapId, allowedFirstHops);
+
+  const adjacentUnvisitedPortals = validPortals
+    .filter((p) => !state.visitedMaps.includes(p.dstMap) && isPlayableMap(maps[p.dstMap]))
+    .map((p) => ({ portal: p, threat: evaluateMapThreat(p.dstMap) }))
+    .sort((a, b) => {
+      if (a.threat.safe !== b.threat.safe) return a.threat.safe ? -1 : 1;
+      if (a.portal.isWaypoint !== b.portal.isWaypoint) return a.portal.isWaypoint ? 1 : -1;
+      return a.portal.dstMap - b.portal.dstMap;
+    });
+
+  const safeAdjacentUnvisited = adjacentUnvisitedPortals.filter((x) => x.threat.safe);
+
+  const reachableUnvisitedMaps = maps
+    .filter(
+      (candidate) =>
+        isPlayableMap(candidate) &&
+        !state.visitedMaps.includes(candidate.id) &&
+        mapHops.has(candidate.id)
+    )
+    .map((candidate) => {
+      const hopInfo = mapHops.get(candidate.id)!;
+      const threat = evaluateMapThreat(candidate.id);
+      const firstHopThreat = evaluateMapThreat(hopInfo.firstHop);
+      return {
+        map: candidate,
+        hops: hopInfo.hops,
+        firstHop: hopInfo.firstHop,
+        threat,
+        routeSafe: threat.safe && (hopInfo.hops === 1 || firstHopThreat.safe),
+      };
+    })
+    .sort((a, b) => {
+      if (a.routeSafe !== b.routeSafe) return a.routeSafe ? -1 : 1;
+      return a.hops - b.hops || a.threat.avgAtk - b.threat.avgAtk || a.map.id - b.map.id;
+    });
+
+  let targetPortal: PortalPoint | null = null;
+  const readyToLeaveMap =
+    reachableEnemies.length === 0 &&
+    state.mapClearTimeSec > 3.0 &&
+    mem.portalLockTimer <= 0 &&
+    validPortals.length > 0;
+
+  if (readyToLeaveMap) {
+    if (safeAdjacentUnvisited.length > 0) {
+      // 1) If ready to turn in a quest, prefer an adjacent safe unvisited Quest Hub (e.g. 2->3, 4->10, 5->6)
+      if (state.questTurnInReady && !questNpc) {
+        targetPortal =
+          safeAdjacentUnvisited.find((x) => QUEST_HUB_IDS.has(x.portal.dstMap))?.portal ||
+          safeAdjacentUnvisited[0].portal;
+      } else if (
+        activeQuest &&
+        state.questAccepted &&
+        !state.questTurnInReady &&
+        !state.visitedMaps.includes(activeQuest.targetMap)
+      ) {
+        // 2) If active quest points to an unvisited safe adjacent map, enter it directly
+        targetPortal =
+          safeAdjacentUnvisited.find((x) => x.portal.dstMap === activeQuest.targetMap)?.portal ||
+          safeAdjacentUnvisited[0].portal;
+      } else {
+        // 3) Otherwise always advance into a safe adjacent unvisited map (never backtrack to old maps!)
+        targetPortal = safeAdjacentUnvisited[0].portal;
+      }
+    } else if (reachableUnvisitedMaps.some((x) => x.routeSafe)) {
+      // Dead-end or all safe neighbors already cleared: route via shortest safe hops to nearest safe unvisited map
+      const nearestSafe = reachableUnvisitedMaps.find((x) => x.routeSafe)!;
+      targetPortal = validPortals.find((p) => p.dstMap === nearestSafe.firstHop) || null;
+    } else if (adjacentUnvisitedPortals.length > 0) {
+      // Only high-tier unvisited portals remain: pick the least threatening adjacent unvisited portal
+      const leastThreat = [...adjacentUnvisitedPortals].sort(
+        (a, b) => a.threat.avgAtk - b.threat.avgAtk || a.portal.dstMap - b.portal.dstMap
+      )[0];
+      targetPortal = leastThreat.portal;
+    } else if (reachableUnvisitedMaps.length > 0) {
+      const nearestAny = reachableUnvisitedMaps[0];
+      targetPortal = validPortals.find((p) => p.dstMap === nearestAny.firstHop) || null;
+    } else if (state.questTurnInReady && !questNpc) {
+      // World fully visited: return to nearest Quest Hub
+      const nearestHub = [...QUEST_HUB_IDS]
+        .filter((id) => id !== state.currentMapId && mapHops.has(id))
+        .sort((a, b) => (mapHops.get(a)?.hops ?? 999) - (mapHops.get(b)?.hops ?? 999))[0];
+      const hopHub = nearestHub !== undefined ? mapHops.get(nearestHub)?.firstHop ?? null : null;
+      if (hopHub !== null) {
+        targetPortal = validPortals.find((p) => p.dstMap === hopHub) || null;
+      }
+    } else if (activeQuest && activeQuest.targetMap !== state.currentMapId) {
+      const nextHop = mapHops.get(activeQuest.targetMap)?.firstHop ?? null;
+      if (nextHop !== null) {
+        targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
+      }
     }
   }
 
   if (targetPortal) {
     const dPortal = Math.hypot(targetPortal.x - hero.x, targetPortal.y - hero.y);
-    // Match INTERACT's radius so the bot does not circle the exact portal center.
-    if (dPortal <= 1.25) {
-      mem.portalLockTimer = 2.5;
-      mem.humanPauseTimer = 0.25;
-      mem.cachedPath = [];
-      mem.cachedGoalTag = '';
-      mem.exploreGoal = null;
-      pushLog(state, 'BOT', `Переход через портал в «${targetPortal.dstMapName}»`);
-      return commitAction(
-        'TRAVEL_PORTAL',
-        `Вхожу в портал -> ${targetPortal.dstMapName}`,
-        targetPortal.dstMapName,
-        'INTERACT'
-      );
-    }
-    const tag = `portal:${targetPortal.dstMap}`;
-    const step = followGoal(tag, targetPortal.x, targetPortal.y, 1500);
-    if (step) {
-      return commitAction(
-        'TRAVEL_PORTAL',
-        `Направляюсь к порталу в «${targetPortal.dstMapName}»`,
-        targetPortal.dstMapName,
-        step.key,
-        step.path,
-        tag
-      );
+    if (dPortal <= 1.48) {
+      if (mem.lastPortalAttemptDst === targetPortal.dstMap) {
+        mem.portalFailCount += 1;
+      } else {
+        mem.lastPortalAttemptDst = targetPortal.dstMap;
+        mem.portalFailCount = 1;
+      }
+      if (mem.portalFailCount >= 4) {
+        blacklistTag(`portal:${targetPortal.dstMap}`, 5);
+        mem.portalFailCount = 0;
+      } else {
+        mem.humanPauseTimer = 0.2;
+        mem.cachedPath = [];
+        mem.cachedGoalTag = '';
+        mem.exploreGoal = null;
+        pushLog(state, 'BOT', `Переход через портал в «${targetPortal.dstMapName}»`);
+        return commitAction(
+          'TRAVEL_PORTAL',
+          `Вхожу в портал -> ${targetPortal.dstMapName}`,
+          targetPortal.dstMapName,
+          'INTERACT'
+        );
+      }
+    } else {
+      const tag = `portal:${targetPortal.dstMap}`;
+      const step = followRoute(tag, targetPortal.x, targetPortal.y, routeById.get(tag));
+      if (step) {
+        return commitAction(
+          'TRAVEL_PORTAL',
+          `Направляюсь к порталу в «${targetPortal.dstMapName}»`,
+          targetPortal.dstMapName,
+          step.key,
+          step.path,
+          tag
+        );
+      }
     }
   }
 
@@ -1027,7 +1375,7 @@ export function computeHumanBotAction(
 
   if (mem.exploreGoal) {
     const tag = `explore:${mem.exploreGoal[0]},${mem.exploreGoal[1]}`;
-    const step = followGoal(tag, mem.exploreGoal[0], mem.exploreGoal[1], 1200);
+    const step = followRoute(tag, mem.exploreGoal[0], mem.exploreGoal[1]);
     if (step) {
       return commitAction(
         'EXPLORE_MAP',
@@ -1041,7 +1389,6 @@ export function computeHumanBotAction(
     mem.exploreGoal = null;
   }
 
-  // The reachable area is fully explored. Never wander without a target.
   mem.exploreGoal = null;
   mem.cachedGoalTag = '';
   mem.cachedPath = [];

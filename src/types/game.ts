@@ -136,7 +136,9 @@ export interface HeroState {
   y: number;
   dir: Direction;
   animState: 'IDLE' | 'WALK' | 'ATTACK' | 'CAST' | 'HURT';
+  animVariant?: 'SKILL_HEAVY' | 'SKILL_MAGIC' | 'SKILL_ULT';
   animTimer: number;
+  animDuration?: number;
   level: number;
   xp: number;
   xpNext: number;
@@ -287,6 +289,16 @@ export interface GameDatabase {
   quests: QuestDef[];
 }
 
+export interface RemoteCompanionWorld {
+  mapId: number;
+  enemies: EnemyEntity[];
+  drops: LootDrop[];
+  resources: ResourceNode[];
+  npcs: NpcEntity[];
+  portals: PortalPoint[];
+  mapClearTimeSec: number;
+}
+
 export interface CompanionState {
   name: string;
   personality?: 'SCOUT';
@@ -295,6 +307,19 @@ export interface CompanionState {
   repathTimer: number;
   attackTimer: number;
   lastMapId: number;
+  thought?: string;
+  tactic?: AdaptiveTactic;
+  visitedMaps?: number[];
+  travelCooldown?: number;
+  portalLockTimer?: number;
+  lastShopVisitSec?: number;
+  lastGearCheckSec?: number;
+  dodgeCooldownTimer?: number;
+  noProgressTimer?: number;
+  progressBestDist?: number;
+  progressGoalId?: string;
+  targetUid?: string;
+  remoteWorld?: RemoteCompanionWorld | null;
 }
 
 export interface SimulationState {

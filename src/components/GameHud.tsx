@@ -50,8 +50,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   onRestart,
   muted,
 }) => {
-  const [iconErr, setIconErr] = useState(false);
+  const [inspectTarget, setInspectTarget] = useState<'HERO' | 'COMPANION'>('HERO');
   const { hero } = state;
+  const companion = state.companion;
+  const inspectedHero = inspectTarget === 'COMPANION' && companion?.hero ? companion.hero : hero;
   const currentMap = maps[state.currentMapId];
   const activeQuest = db.quests[state.activeQuestIdx];
   const questMapName = activeQuest ? maps[activeQuest.targetMap]?.name || '' : '';
@@ -77,92 +79,157 @@ export const GameHud: React.FC<GameHudProps> = ({
   }, [openWindow, onSelectWindow]);
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-2.5">
-      {/* COMPACT TOP OVERLAYS: Micro Hero Status (Left) + Micro Quest Tracker left of Minimap (Right) */}
+    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-2">
+      {/* COMPACT SLIM TOP OVERLAYS: Side-by-side Micro Party Strip (Left) + Full-Text Quest Card left of Minimap (Right) */}
       <div className="flex items-start justify-between gap-2">
-        <div className="pointer-events-auto w-40 bg-[#0C1119]/84 backdrop-blur-sm border border-[#B48E4A]/40 rounded px-1.5 py-1 shadow-lg space-y-0.5">
-          <div className="flex items-center gap-2">
-            <div className="w-6 h-6 rounded border border-[#B48E4A]/55 bg-[#141C28] flex items-center justify-center shrink-0 overflow-hidden">
-              {!iconErr ? (
+        <div className="flex flex-col lg:flex-row items-start gap-1.5">
+          {/* Hero Burhan Compact Status Card */}
+          <div className="pointer-events-auto min-w-[198px] max-w-[250px] bg-[#0C1119]/84 backdrop-blur-sm border border-[#B48E4A]/45 rounded px-2 py-1 shadow-lg space-y-0.5">
+            <div className="flex items-center gap-1.5">
+              <div className="w-7 h-7 rounded border border-amber-500/60 bg-[#141C28] flex items-center justify-center shrink-0 overflow-hidden">
                 <img
-                  src="/game/imgs/icon.png"
+                  src="/src/assets/images/hero_portrait_1796593628436.jpg"
                   alt="Бурхан"
-                  referrerPolicy="no-referrer"
-                  onError={() => setIconErr(true)}
-                  className="w-5 h-5 object-contain"
+                  className="w-full h-full object-cover"
                 />
-              ) : (
-                <span className="font-display text-xs font-bold text-amber-400">Б</span>
-              )}
+              </div>
+
+              <div className="flex-1 min-w-0 space-y-0.5">
+                <div className="flex items-baseline justify-between gap-1.5 text-[10px] leading-none">
+                  <span className="font-display font-bold text-amber-100 whitespace-nowrap">
+                    Бурхан Ур.{hero.level}
+                  </span>
+                  <span className="font-mono-num text-amber-400 whitespace-nowrap tabular-nums">
+                    {hero.gold}з
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <div className="flex-1 h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-rose-700 to-rose-500 transition-all duration-150"
+                      style={{ width: `${hpPct}%` }}
+                    />
+                  </div>
+                  <span className="text-[9px] font-mono-num font-semibold text-rose-200 leading-none whitespace-nowrap tabular-nums">
+                    {Math.ceil(hero.hp)}/{hero.maxHp}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1">
+                  <div className="h-1 bg-[#070A0F] border border-slate-800/80 rounded-sm overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-sky-700 to-sky-400 transition-all duration-150"
+                      style={{ width: `${mpPct}%` }}
+                    />
+                  </div>
+                  <div className="h-1 bg-[#070A0F] rounded-sm overflow-hidden">
+                    <div
+                      className="h-full bg-amber-400 transition-all duration-200"
+                      style={{ width: `${xpPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div className="flex-1 min-w-0 space-y-0.5">
-              <div className="flex items-baseline justify-between gap-1 text-[11px]">
-                <span className="font-display font-bold text-amber-100 truncate">
-                  Ур.{hero.level}
-                </span>
-                <span className="font-mono-num text-amber-400 shrink-0 tabular-nums">
-                  {hero.gold}з
-                </span>
-              </div>
+            <div className="flex items-center justify-between gap-2 text-[9px] font-mono-num text-slate-300 leading-tight tabular-nums whitespace-nowrap">
+              <span>Атк {hero.atk} · Защ {hero.def} · Крит {hero.critChance}%</span>
+              <span className="text-amber-300 font-sans font-semibold">{TACTIC_LABELS[state.botIntent.tactic]}</span>
+            </div>
 
-              <div className="relative h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-rose-700 to-rose-500 transition-all duration-150"
-                  style={{ width: `${hpPct}%` }}
-                />
-                <span className="absolute inset-0 flex items-center justify-center text-[8px] font-mono-num font-semibold text-white leading-none tabular-nums">
-                  {Math.ceil(hero.hp)}/{hero.maxHp}
-                </span>
-              </div>
-
-              <div className="relative h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
-                <div
-                  className="h-full bg-gradient-to-r from-sky-700 to-sky-400 transition-all duration-150"
-                  style={{ width: `${mpPct}%` }}
-                />
-              </div>
+            <div className="text-[9px] leading-tight text-slate-300/95 [overflow-wrap:anywhere]">
+              <span className="text-amber-200/90 font-medium">{currentMap?.name}:</span> {state.botIntent.thought}
             </div>
           </div>
 
-          <div className="h-0.5 bg-[#070A0F] rounded-sm overflow-hidden">
-            <div
-              className="h-full bg-amber-400 transition-all duration-200"
-              style={{ width: `${xpPct}%` }}
-            />
-          </div>
+          {/* Independent Companion Taren Compact Status Card */}
+          {companion?.hero && (() => {
+            const ally = companion.hero;
+            const allyHpPct = Math.max(0, Math.min(100, (ally.hp / Math.max(1, ally.maxHp)) * 100));
+            const allyMpPct = Math.max(0, Math.min(100, (ally.mp / Math.max(1, ally.maxMp)) * 100));
+            const allyXpPct = Math.max(0, Math.min(100, (ally.xp / Math.max(1, ally.xpNext)) * 100));
+            const allyMapName = maps[companion.lastMapId]?.name || currentMap?.name || '';
+            const allyTactic = companion.tactic || 'BALANCED';
+            return (
+              <div className="pointer-events-auto min-w-[198px] max-w-[250px] bg-[#08131D]/84 backdrop-blur-sm border border-sky-400/45 rounded px-2 py-1 shadow-lg space-y-0.5">
+                <div className="flex items-center gap-1.5">
+                  <div className="w-7 h-7 rounded border border-sky-400/60 bg-[#0E1726] flex items-center justify-center shrink-0 overflow-hidden">
+                    <img
+                      src="/src/assets/images/companion_portrait_1796593639150.jpg"
+                      alt="Тарен"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-0.5">
+                    <div className="flex items-baseline justify-between gap-1.5 text-[10px] leading-none">
+                      <span className="font-display font-bold text-sky-200 whitespace-nowrap">
+                        Тарен Ур.{ally.level}
+                      </span>
+                      <span className="font-mono-num text-sky-300 whitespace-nowrap tabular-nums">
+                        {ally.gold}з
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <div className="flex-1 h-1.5 bg-[#070A0F] border border-slate-800 rounded-sm overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-rose-700 to-rose-500 transition-all duration-150"
+                          style={{ width: `${allyHpPct}%` }}
+                        />
+                      </div>
+                      <span className="text-[9px] font-mono-num font-semibold text-rose-200 leading-none whitespace-nowrap tabular-nums">
+                        {Math.ceil(ally.hp)}/{ally.maxHp}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <div className="h-1 bg-[#070A0F] border border-slate-800/80 rounded-sm overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-sky-700 to-sky-400 transition-all duration-150"
+                          style={{ width: `${allyMpPct}%` }}
+                        />
+                      </div>
+                      <div className="h-1 bg-[#070A0F] rounded-sm overflow-hidden">
+                        <div
+                          className="h-full bg-sky-400 transition-all duration-200"
+                          style={{ width: `${allyXpPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
 
-          <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-300 tabular-nums">
-            <span>А{hero.atk}</span>
-            <span>З{hero.def}</span>
-            <span>Кр{hero.critChance}%</span>
-            <span className="text-amber-300">{TACTIC_LABELS[state.botIntent.tactic]}</span>
-          </div>
+                <div className="flex items-center justify-between gap-2 text-[9px] font-mono-num text-slate-300 leading-tight tabular-nums whitespace-nowrap">
+                  <span>Атк {ally.atk} · Защ {ally.def} · Уб {ally.kills}</span>
+                  <span className="text-sky-300 font-sans font-semibold">{TACTIC_LABELS[allyTactic]}</span>
+                </div>
 
-          <div className="text-[9px] text-slate-300/90 truncate" title={state.botIntent.thought}>
-            {currentMap?.name}: {state.botIntent.thought}
-          </div>
+                <div className="text-[9px] leading-tight text-sky-200/90 [overflow-wrap:anywhere]">
+                  <span className="text-sky-300 font-medium">{allyMapName}:</span> {companion.thought || 'Исследую мир'}
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
-        {/* Micro Quest Card placed neatly left of the 96px canvas minimap */}
-        <div className="pointer-events-auto hidden md:block mr-[112px] w-48 bg-[#0C1119]/82 backdrop-blur-sm border border-[#B48E4A]/40 rounded px-2 py-1.5 shadow-lg">
+        {/* Compact Quest Card left of the 76px canvas minimap */}
+        <div className="pointer-events-auto hidden sm:block mr-[88px] min-w-[165px] max-w-[235px] bg-[#0C1119]/82 backdrop-blur-sm border border-[#B48E4A]/40 rounded px-2 py-1 shadow-lg">
           {activeQuest ? (
             <div className="space-y-0.5">
-              <div className="flex items-center justify-between text-[10px] text-amber-400 font-semibold">
-                <span>Задание</span>
-                <span className="text-slate-400 font-normal truncate ml-1">{questMapName}</span>
+              <div className="flex items-baseline justify-between gap-2 text-[9px] leading-tight text-amber-400 font-semibold">
+                <span className="shrink-0">Задание</span>
+                <span className="text-slate-300 font-normal text-right [overflow-wrap:anywhere]">{questMapName}</span>
               </div>
-              <div className="text-[11px] font-semibold text-slate-100 truncate">
+              <div className="text-[10px] leading-tight font-semibold text-slate-100 [overflow-wrap:anywhere]">
                 {activeQuest.name}
               </div>
-              <div className="text-[10px] font-mono-num text-slate-300 tabular-nums">
+              <div className="text-[9px] font-mono-num text-slate-300 leading-tight tabular-nums">
                 {state.questTurnInReady
                   ? 'Готово — сдача отчёта'
-                  : `Вр ${Math.min(state.questKills, activeQuest.killsNeeded)}/${activeQuest.killsNeeded} · Тр ${state.questItemsFound}/${state.questItemsNeeded}`}
+                  : `Враги ${Math.min(state.questKills, activeQuest.killsNeeded)}/${activeQuest.killsNeeded} · Трофеи ${state.questItemsFound}/${state.questItemsNeeded}`}
               </div>
             </div>
           ) : (
-            <div className="text-[11px] text-emerald-400 font-medium">Все задания сданы</div>
+            <div className="text-[10px] text-emerald-400 font-medium">Все задания сданы</div>
           )}
         </div>
       </div>
@@ -170,18 +237,46 @@ export const GameHud: React.FC<GameHudProps> = ({
       {/* CENTER COMPACT MODAL RPG WINDOWS */}
       {openWindow !== 'NONE' && (
         <div className="pointer-events-auto my-auto mx-auto w-full max-w-2xl bg-[#0D121B]/95 backdrop-blur-md border border-[#B48E4A]/55 rounded-lg shadow-2xl overflow-hidden">
-          <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-[#121925]">
-            <h2 className="font-display text-sm font-bold text-amber-200">
-              {openWindow === 'CHARACTER'
-                ? 'Персонаж, снаряжение и руны'
-                : openWindow === 'SKILLS'
-                ? `Навыки и умения (очков: ${hero.skillPoints})`
-                : openWindow === 'QUESTS'
-                ? 'Журнал заданий'
-                : openWindow === 'WORLD_MAP'
-                ? `Карта мира (${state.visitedMaps.length} / ${maps.filter((m) => m && m.id >= 1 && m.walk?.some((row) => row.some((tile) => tile === 1))).length})`
-                : 'Хроника событий'}
-            </h2>
+          <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-[#121925] gap-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <h2 className="font-display text-sm font-bold text-amber-200 truncate">
+                {openWindow === 'CHARACTER'
+                  ? `Персонаж: ${inspectTarget === 'COMPANION' ? 'Тарен' : 'Бурхан'} (Ур. ${inspectedHero.level})`
+                  : openWindow === 'SKILLS'
+                  ? `Навыки: ${inspectTarget === 'COMPANION' ? 'Тарен' : 'Бурхан'} (очков: ${inspectedHero.skillPoints})`
+                  : openWindow === 'QUESTS'
+                  ? 'Журнал заданий'
+                  : openWindow === 'WORLD_MAP'
+                  ? `Карта мира (${state.visitedMaps.length} / ${maps.filter((m) => m && m.id >= 1 && m.walk?.some((row) => row.some((tile) => tile === 1))).length})`
+                  : 'Хроника событий'}
+              </h2>
+              {(openWindow === 'CHARACTER' || openWindow === 'SKILLS') && companion?.hero && (
+                <div className="flex items-center gap-1 bg-[#090D14] border border-slate-800 rounded p-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setInspectTarget('HERO')}
+                    className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors ${
+                      inspectTarget === 'HERO'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Бурхан
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectTarget('COMPANION')}
+                    className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors ${
+                      inspectTarget === 'COMPANION'
+                        ? 'bg-sky-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Тарен
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => onSelectWindow('NONE')}
@@ -199,55 +294,74 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <div className="grid grid-cols-3 gap-2 text-xs bg-[#090D14] border border-slate-800 p-2.5 rounded tabular-nums">
                     <div>
                       <div className="text-[11px] text-slate-400">Атака</div>
-                      <div className="font-mono-num font-semibold text-slate-100">{hero.atk}</div>
+                      <div className="font-mono-num font-semibold text-slate-100">{inspectedHero.atk}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Защита</div>
-                      <div className="font-mono-num font-semibold text-slate-100">{hero.def}</div>
+                      <div className="font-mono-num font-semibold text-slate-100">{inspectedHero.def}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Крит</div>
-                      <div className="font-mono-num font-semibold text-amber-400">{hero.critChance}%</div>
+                      <div className="font-mono-num font-semibold text-amber-400">{inspectedHero.critChance}%</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Сила</div>
-                      <div className="font-mono-num text-slate-200">{hero.baseStr}</div>
+                      <div className="font-mono-num text-slate-200">{inspectedHero.baseStr}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Ловкость</div>
-                      <div className="font-mono-num text-slate-200">{hero.baseAgi}</div>
+                      <div className="font-mono-num text-slate-200">{inspectedHero.baseAgi}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Вампир</div>
-                      <div className="font-mono-num text-emerald-400">{hero.lifesteal}%</div>
+                      <div className="font-mono-num text-emerald-400">{inspectedHero.lifesteal}%</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Убито</div>
-                      <div className="font-mono-num text-slate-200">{hero.kills}</div>
+                      <div className="font-mono-num text-slate-200">{inspectedHero.kills}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Сундуков</div>
-                      <div className="font-mono-num text-slate-200">{hero.chestsOpened}</div>
+                      <div className="font-mono-num text-slate-200">{inspectedHero.chestsOpened}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-400">Трав</div>
-                      <div className="font-mono-num text-slate-200">{hero.herbsCollected}</div>
+                      <div className="font-mono-num text-slate-200">{inspectedHero.herbsCollected}</div>
                     </div>
                   </div>
 
                   <div className="space-y-1">
                     <div className="text-xs font-semibold text-amber-300">Экипировка</div>
                     {SLOT_LABELS.map(({ key, label }) => {
-                      const id = hero.equipment[key];
+                      const id = inspectedHero.equipment[key];
                       const item = id != null ? db.items[id] : null;
+                      const statParts: string[] = [];
+                      if (item) {
+                        if (item.atk) statParts.push(`+${item.atk} АТК`);
+                        if (item.def) statParts.push(`+${item.def} ЗАЩ`);
+                        if (item.hp) statParts.push(`+${item.hp} HP`);
+                        if (item.str) statParts.push(`+${item.str} СИЛ`);
+                        if (item.agi) statParts.push(`+${item.agi} ЛОВ`);
+                      }
                       return (
                         <div
                           key={key}
-                          className="flex items-center justify-between text-xs py-1 border-b border-slate-800/70"
+                          className="flex items-center justify-between gap-2 text-xs py-1 border-b border-slate-800/70"
                         >
-                          <span className="text-slate-400">{label}</span>
-                          <span className={item ? 'text-slate-100 font-medium' : 'text-slate-600'}>
-                            {item ? item.name : 'Пусто'}
+                          <span className="text-slate-400 shrink-0">{label}</span>
+                          <span className={item ? 'text-slate-100 font-medium text-right' : 'text-slate-600'}>
+                            {item ? (
+                              <>
+                                {item.name}
+                                {statParts.length > 0 && (
+                                  <span className="ml-1.5 text-[10px] font-mono-num text-emerald-300/90 tabular-nums">
+                                    ({statParts.slice(0, 2).join(' · ')})
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              'Пусто'
+                            )}
                           </span>
                         </div>
                       );
@@ -259,8 +373,20 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-amber-300">Гнёзда рун (6)</div>
                     <div className="grid grid-cols-2 gap-1.5">
-                      {hero.runes.map((runeId, idx) => {
+                      {inspectedHero.runes.map((runeId, idx) => {
                         const rune = runeId != null ? db.items[runeId] : null;
+                        const runeBonus: string[] = [];
+                        if (rune) {
+                          if (rune.atk) runeBonus.push(`+${rune.atk} АТК`);
+                          if (rune.def) runeBonus.push(`+${rune.def} ЗАЩ`);
+                          if (rune.str) runeBonus.push(`${rune.str > 0 ? '+' : ''}${rune.str} СИЛ`);
+                          if (rune.agi) runeBonus.push(`${rune.agi > 0 ? '+' : ''}${rune.agi} ЛОВ`);
+                          if (rune.hp) runeBonus.push(`+${rune.hp} HP`);
+                          if (rune.mp) runeBonus.push(`+${rune.mp} MP`);
+                          if (rune.lifesteal) runeBonus.push(`${rune.lifesteal}% вамп.`);
+                          if (rune.critBonus) runeBonus.push(`+${rune.critBonus}% крит`);
+                          if (rune.moveSpeedBonus) runeBonus.push(`+${rune.moveSpeedBonus}% скр.`);
+                        }
                         return (
                           <div
                             key={idx}
@@ -270,6 +396,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                             <div className={rune ? 'text-purple-300 font-medium truncate' : 'text-slate-600'}>
                               {rune ? rune.name : 'Свободно'}
                             </div>
+                            {rune && runeBonus.length > 0 && (
+                              <div className="text-[10px] font-mono-num text-slate-400 truncate tabular-nums">
+                                {runeBonus.slice(0, 2).join(' · ')}
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -278,10 +409,10 @@ export const GameHud: React.FC<GameHudProps> = ({
 
                   <div className="space-y-1">
                     <div className="text-xs font-semibold text-amber-300">
-                      Сумка ({hero.inventory.length})
+                      Сумка ({inspectedHero.inventory.length})
                     </div>
                     <div className="max-h-36 overflow-y-auto space-y-0.5 pr-1">
-                      {hero.inventory.map((inv) => {
+                      {inspectedHero.inventory.map((inv) => {
                         const item = db.items[inv.itemId];
                         if (!item) return null;
                         return (
@@ -312,7 +443,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             {openWindow === 'SKILLS' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {db.skills.map((skill, idx) => {
-                  const lvl = hero.skillLevels[idx] || 0;
+                  const lvl = inspectedHero.skillLevels[idx] || 0;
                   return (
                     <div
                       key={skill.id}
@@ -374,6 +505,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   .filter((m) => m && m.id >= 1)
                   .map((m) => {
                     const isCur = m.id === state.currentMapId;
+                    const isAllyHere = m.id === companion?.lastMapId;
                     const isVis = state.visitedMaps.includes(m.id);
                     const isQuest = activeQuest?.targetMap === m.id;
                     return (
@@ -382,6 +514,8 @@ export const GameHud: React.FC<GameHudProps> = ({
                         className={`p-2 rounded border text-xs ${
                           isCur
                             ? 'bg-amber-500/15 border-amber-500 text-amber-200'
+                            : isAllyHere
+                            ? 'bg-sky-500/15 border-sky-400 text-sky-200'
                             : isQuest
                             ? 'bg-sky-500/10 border-sky-500/50 text-sky-200'
                             : isVis
@@ -391,7 +525,19 @@ export const GameHud: React.FC<GameHudProps> = ({
                       >
                         <div className="flex justify-between font-mono-num text-[10px] text-slate-400 tabular-nums">
                           <span>#{m.id}</span>
-                          <span>{isCur ? 'Здесь' : isQuest ? 'Цель' : isVis ? 'Открыта' : 'Закрыта'}</span>
+                          <span>
+                            {isCur && isAllyHere
+                              ? 'Оба здесь'
+                              : isCur
+                              ? 'Бурхан'
+                              : isAllyHere
+                              ? 'Тарен'
+                              : isQuest
+                              ? 'Цель'
+                              : isVis
+                              ? 'Открыта'
+                              : 'Закрыта'}
+                          </span>
                         </div>
                         <div className="font-medium truncate mt-0.5 text-[11px]">{m.name}</div>
                       </div>

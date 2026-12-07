@@ -218,10 +218,16 @@ function reconstructPath(
   return path;
 }
 
-export function findNextMapToward(maps: MapData[], fromMapId: number, targetMapId: number): number | null {
-  if (fromMapId === targetMapId) return null;
+export function computeMapHops(
+  maps: MapData[],
+  fromMapId: number,
+  allowedFirstHops?: Set<number>
+): Map<number, { hops: number; firstHop: number }> {
+  const result = new Map<number, { hops: number; firstHop: number }>();
   const visited = new Set<number>([fromMapId]);
-  const queue: { mapId: number; firstHop: number | null }[] = [{ mapId: fromMapId, firstHop: null }];
+  const queue: { mapId: number; hops: number; firstHop: number | null }[] = [
+    { mapId: fromMapId, hops: 0, firstHop: null },
+  ];
 
   while (queue.length > 0) {
     const cur = queue.shift()!;
@@ -230,13 +236,20 @@ export function findNextMapToward(maps: MapData[], fromMapId: number, targetMapI
     for (const p of map.portals) {
       const nextId = p[1];
       if (nextId < 1 || nextId >= maps.length) continue;
+      if (cur.hops === 0 && allowedFirstHops && !allowedFirstHops.has(nextId)) continue;
       const firstHop = cur.firstHop ?? nextId;
-      if (nextId === targetMapId) return firstHop;
       if (!visited.has(nextId)) {
         visited.add(nextId);
-        queue.push({ mapId: nextId, firstHop });
+        const nextHops = cur.hops + 1;
+        result.set(nextId, { hops: nextHops, firstHop });
+        queue.push({ mapId: nextId, hops: nextHops, firstHop });
       }
     }
   }
-  return null;
+  return result;
+}
+
+export function findNextMapToward(maps: MapData[], fromMapId: number, targetMapId: number): number | null {
+  if (fromMapId === targetMapId) return null;
+  return computeMapHops(maps, fromMapId).get(targetMapId)?.firstHop ?? null;
 }

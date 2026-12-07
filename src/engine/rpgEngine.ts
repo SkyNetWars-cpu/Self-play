@@ -17,9 +17,11 @@ import {
 } from '../types/game';
 import { soundFx } from './audio';
 import {
+  computeMapHops,
   computeReachableMask,
   findNearestReachable,
   findNearestWalkable,
+  findNextMapToward,
   findPathAStarFull,
   isWalkable,
 } from './pathfinding';
@@ -48,7 +50,24 @@ export function syncUidCounter(state: SimulationState): void {
   state.floatingTexts?.forEach((f) => scan(f.id));
   state.hero?.inventory?.forEach((i) => scan(i.uid));
   state.companion?.hero?.inventory?.forEach((i) => scan(i.uid));
+  state.companion?.remoteWorld?.enemies?.forEach((e) => scan(e.uid));
+  state.companion?.remoteWorld?.drops?.forEach((d) => scan(d.uid));
+  state.companion?.remoteWorld?.resources?.forEach((r) => scan(r.uid));
+  state.companion?.remoteWorld?.npcs?.forEach((n) => scan(n.uid));
   uidCounter = max;
+}
+
+function isCompanionActor(state: SimulationState, actor: HeroState): boolean {
+  return Boolean(state.companion?.hero && actor === state.companion.hero);
+}
+
+function actorDisplayName(state: SimulationState, actor: HeroState): string {
+  return isCompanionActor(state, actor) ? 'Тарен' : 'Бурхан';
+}
+
+function isActorOnCurrentMap(state: SimulationState, actor: HeroState): boolean {
+  if (!isCompanionActor(state, actor)) return true;
+  return state.companion.lastMapId === state.currentMapId;
 }
 
 // Authentic J2ME direction order: 0=UP, 1=LEFT, 2=DOWN, 3=RIGHT
@@ -87,9 +106,9 @@ export function itemPowerScore(item: ItemDef): number {
     item.agi * 2.0 +
     item.hp * 0.14 +
     item.mp * 0.08 +
-    item.lifesteal * 4.5 +
-    (item.critBonus || 0) * 2.0 +
-    (item.moveSpeedBonus || 0) * 1.5
+    item.lifesteal * 7.0 +
+    (item.critBonus || 0) * 8.0 +
+    (item.moveSpeedBonus || 0) * 3.5
   );
 }
 
@@ -214,10 +233,58 @@ export function removeInventoryItem(hero: HeroState, itemId: number, qty = 1): b
   return true;
 }
 
-export function equipBestFromInventory(state: SimulationState, db: GameDatabase): boolean {
-  const { hero } = state;
+function absorbRuneIntoHero(
+  state: SimulationState,
+  db: GameDatabase,
+  hero: HeroState,
+  item: ItemDef,
+  count: number,
+  label: string,
+  visible: boolean
+): void {
+  const score = Math.max(18, itemPowerScore(item));
+  const xpPerRune = Math.max(22, Math.round(score * 0.85 + hero.level * 14));
+  const totalXp = xpPerRune * count;
+  const statPerRune = Math.max(1, Math.round(score / 45));
+  const totalStat = statPerRune * count;
+  if (item.str + item.atk >= item.agi + item.def) {
+    hero.baseStr += totalStat;
+  } else {
+    hero.baseAgi += totalStat;
+  }
+  recomputeHeroStats(hero, db);
+  hero.hp = Math.min(hero.maxHp, hero.hp + Math.round(hero.maxHp * 0.06 * count));
+  hero.mp = Math.min(hero.maxMp, hero.mp + Math.round(hero.maxMp * 0.08 * count));
+  awardXpAndCheckLevel(state, db, totalXp, hero);
+  pushLog(
+    state,
+    'LOOT',
+    `${label} поглотил руну «${item.name}»${count > 1 ? ` x${count}` : ''}: +${totalXp} XP, +${totalStat} хар.`
+  );
+  if (visible) {
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: hero.x,
+      y: hero.y - 0.85,
+      text: `+Руна +${totalXp} XP`,
+      color: '#C084FC',
+      ttl: 1.2,
+      maxTtl: 1.2,
+    });
+  }
+}
+
+export function equipBestFromInventory(
+  state: SimulationState,
+  db: GameDatabase,
+  actor: HeroState = state.hero
+): boolean {
+  const hero = actor;
+  const label = actorDisplayName(state, hero);
+  const visible = isActorOnCurrentMap(state, hero);
   let changed = false;
 
+  // 1. Equip strongest available gear per slot
   for (const inv of [...hero.inventory]) {
     const item = db.items[inv.itemId];
     if (!item || item.cat < 1 || item.cat > 6) continue;
@@ -234,22 +301,69 @@ export function equipBestFromInventory(state: SimulationState, db: GameDatabase)
         if (currentId != null) addInventoryItem(hero, currentId, 1);
         hero.equipment[slotKey] = item.id;
         changed = true;
-        pushLog(state, 'LOOT', `Надето: ${item.name} (+${item.atk} АТК / +${item.def} ЗАЩ)`);
+        pushLog(state, 'LOOT', `${label} надел: ${item.name} (+${item.atk} АТК / +${item.def} ЗАЩ)`);
       }
     }
   }
 
+  // 2. Salvage obsolete gear in bag (cat 1..6 strictly <= equipped) so bags never fill with unused trash
+  let salvagedGold = 0;
+  let salvagedCount = 0;
   for (const inv of [...hero.inventory]) {
     const item = db.items[inv.itemId];
-    if (!item || item.cat !== 7) continue;
+    if (!item || item.cat < 1 || item.cat > 6 || inv.qty <= 0) continue;
     if (hero.level < item.reqLevel) continue;
+    const slotKey = getSlotKeyForCat(item.cat);
+    if (!slotKey) continue;
+    const currentId = hero.equipment[slotKey];
+    const currentScore = currentId != null && db.items[currentId] ? itemPowerScore(db.items[currentId]) : -1;
+    if (itemPowerScore(item) <= currentScore) {
+      const qty = inv.qty;
+      if (removeInventoryItem(hero, item.id, qty)) {
+        const gain = Math.max(10, Math.round((item.price || 40) * 0.35)) * qty;
+        hero.gold += gain;
+        salvagedGold += gain;
+        salvagedCount += qty;
+        changed = true;
+      }
+    }
+  }
+  if (salvagedCount > 0) {
+    pushLog(state, 'LOOT', `${label}: разобрано старое снаряжение (${salvagedCount} шт.) -> +${salvagedGold} зол.`);
+  }
+
+  // 3. Deduplicate any repeated runes already in the 6 sockets (e.g. 6x Руна Пул from earlier saves)
+  const seenSocketRunes = new Set<number>();
+  for (let idx = 0; idx < hero.runes.length; idx++) {
+    const rId = hero.runes[idx];
+    if (rId == null) continue;
+    if (seenSocketRunes.has(rId)) {
+      hero.runes[idx] = null;
+      const dupItem = db.items[rId];
+      if (dupItem) {
+        absorbRuneIntoHero(state, db, hero, dupItem, 1, label, visible);
+      }
+      changed = true;
+    } else {
+      seenSocketRunes.add(rId);
+    }
+  }
+
+  // 4. Socket unique runes from inventory (one of each kind) and upgrade weaker slots
+  const runeCandidates = [...hero.inventory]
+    .map((inv) => db.items[inv.itemId])
+    .filter((item): item is ItemDef => Boolean(item && item.cat === 7 && hero.level >= item.reqLevel))
+    .sort((a, b) => itemPowerScore(b) - itemPowerScore(a));
+
+  for (const item of runeCandidates) {
+    if (hero.runes.includes(item.id)) continue;
 
     const emptySocket = hero.runes.findIndex((r) => r === null);
     if (emptySocket !== -1) {
       if (removeInventoryItem(hero, item.id, 1)) {
         hero.runes[emptySocket] = item.id;
         changed = true;
-        pushLog(state, 'LOOT', `Руна вставлена в гнездо ${emptySocket + 1}: ${item.name}`);
+        pushLog(state, 'LOOT', `${label}: руна вставлена в гнездо ${emptySocket + 1} (${item.name})`);
       }
       continue;
     }
@@ -263,20 +377,31 @@ export function equipBestFromInventory(state: SimulationState, db: GameDatabase)
         weakestIdx = idx;
       }
     });
-    if (weakestIdx !== -1 && itemPowerScore(item) > weakestScore + 4) {
+    if (weakestIdx !== -1 && itemPowerScore(item) > weakestScore) {
       const oldId = hero.runes[weakestIdx];
       if (removeInventoryItem(hero, item.id, 1)) {
         if (oldId != null) addInventoryItem(hero, oldId, 1);
         hero.runes[weakestIdx] = item.id;
         changed = true;
-        pushLog(state, 'LOOT', `Руна усилена: ${item.name}`);
+        pushLog(state, 'LOOT', `${label}: руна усилена (${item.name})`);
       }
     }
   }
 
+  // 5. Immediately absorb any remaining duplicate or weaker runes in bag so runes are never left unused
+  for (const inv of [...hero.inventory]) {
+    const item = db.items[inv.itemId];
+    if (!item || item.cat !== 7 || inv.qty <= 0) continue;
+    if (hero.level < item.reqLevel) continue;
+    const count = inv.qty;
+    if (!removeInventoryItem(hero, item.id, count)) continue;
+    absorbRuneIntoHero(state, db, hero, item, count, label, visible);
+    changed = true;
+  }
+
   if (changed) {
     recomputeHeroStats(hero, db);
-    soundFx.loot();
+    if (visible) soundFx.loot();
   }
   return changed;
 }
@@ -284,18 +409,25 @@ export function equipBestFromInventory(state: SimulationState, db: GameDatabase)
 export function upgradeAdaptiveSkill(
   state: SimulationState,
   db: GameDatabase,
-  tactic: AdaptiveTactic
+  tactic: AdaptiveTactic,
+  actor: HeroState = state.hero
 ): boolean {
-  const { hero } = state;
+  const hero = actor;
   if (hero.skillPoints <= 0) return false;
+  const isScout = isCompanionActor(state, hero);
+  const label = actorDisplayName(state, hero);
+  const visible = isActorOnCurrentMap(state, hero);
 
-  // Adapt skill choice to current tactical needs
-  const order =
-    tactic === 'CAUTIOUS'
-      ? [13, 6, 2, 7, 11, 3, 14, 15, 0, 1, 4, 5, 10, 9, 8, 12]
-      : tactic === 'BERSERK'
-      ? [15, 14, 0, 8, 12, 1, 2, 5, 3, 13, 4, 11, 6, 7, 9, 10]
-      : [13, 0, 2, 3, 14, 6, 1, 15, 4, 8, 11, 5, 7, 9, 10, 12];
+  // Adapt skill choice to current tactical needs and character class
+  const order = isScout
+    ? tactic === 'CAUTIOUS'
+      ? [13, 6, 3, 7, 15, 11, 9, 12, 14, 10, 8, 2, 0, 1, 4, 5]
+      : [3, 15, 13, 14, 9, 12, 8, 6, 7, 11, 10, 2, 0, 1, 4, 5]
+    : tactic === 'CAUTIOUS'
+    ? [13, 6, 2, 7, 11, 3, 14, 15, 0, 1, 4, 5, 10, 9, 8, 12]
+    : tactic === 'BERSERK'
+    ? [15, 14, 0, 8, 12, 1, 2, 5, 3, 13, 4, 11, 6, 7, 9, 10]
+    : [13, 0, 2, 3, 14, 6, 1, 15, 4, 8, 11, 5, 7, 9, 10, 12];
 
   for (const sIdx of order) {
     const skill = db.skills[sIdx];
@@ -305,8 +437,8 @@ export function upgradeAdaptiveSkill(
       hero.skillLevels[sIdx] = curLvl + 1;
       hero.skillPoints -= 1;
       recomputeHeroStats(hero, db);
-      pushLog(state, 'SYSTEM', `Изучен навык «${skill.name}» (ур. ${curLvl + 1})`);
-      soundFx.levelUp();
+      pushLog(state, 'SYSTEM', `${label} изучил навык «${skill.name}» (ур. ${curLvl + 1})`);
+      if (visible) soundFx.levelUp();
       return true;
     }
   }
@@ -327,10 +459,12 @@ export function countPotions(hero: HeroState, db: GameDatabase, kind: 'HP' | 'MP
 export function usePotion(
   state: SimulationState,
   db: GameDatabase,
-  kind: 'HP' | 'MP'
+  kind: 'HP' | 'MP',
+  actor: HeroState = state.hero
 ): boolean {
-  const { hero } = state;
+  const hero = actor;
   if (hero.potionCooldown > 0) return false;
+  const visible = isActorOnCurrentMap(state, hero);
 
   const potions = hero.inventory
     .map((inv) => ({ inv, item: db.items[inv.itemId] }))
@@ -356,45 +490,55 @@ export function usePotion(
   if (kind === 'HP') {
     const heal = Math.max(chosen.item.hp, Math.round(hero.maxHp * 0.4));
     hero.hp = Math.min(hero.maxHp, hero.hp + heal);
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: hero.x,
-      y: hero.y - 0.7,
-      text: `+${heal} HP`,
-      color: '#34D399',
-      ttl: 1.0,
-      maxTtl: 1.0,
-    });
-    state.effects.push({
-      id: nextUid('fx'),
-      kind: 'HEAL',
-      x: hero.x,
-      y: hero.y,
-      radius: 0.9,
-      ttl: 0.55,
-      maxTtl: 0.55,
-    });
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: hero.x,
+        y: hero.y - 0.7,
+        text: `+${heal} HP`,
+        color: '#34D399',
+        ttl: 1.0,
+        maxTtl: 1.0,
+      });
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'HEAL',
+        x: hero.x,
+        y: hero.y,
+        radius: 0.9,
+        ttl: 0.55,
+        maxTtl: 0.55,
+      });
+    }
   } else {
     const mana = Math.max(chosen.item.mp, Math.round(hero.maxMp * 0.45));
     hero.mp = Math.min(hero.maxMp, hero.mp + mana);
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: hero.x,
-      y: hero.y - 0.7,
-      text: `+${mana} MP`,
-      color: '#60A5FA',
-      ttl: 1.0,
-      maxTtl: 1.0,
-    });
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: hero.x,
+        y: hero.y - 0.7,
+        text: `+${mana} MP`,
+        color: '#60A5FA',
+        ttl: 1.0,
+        maxTtl: 1.0,
+      });
+    }
   }
 
   hero.potionCooldown = 2.3;
-  soundFx.potion();
+  if (visible) soundFx.potion();
   return true;
 }
 
-export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase): boolean {
-  const { hero } = state;
+export function buyRecommendedSupplies(
+  state: SimulationState,
+  db: GameDatabase,
+  actor: HeroState = state.hero
+): boolean {
+  const hero = actor;
+  const label = actorDisplayName(state, hero);
+  const visible = isActorOnCurrentMap(state, hero);
   let traded = false;
 
   // Sell lower-tier bag equipment
@@ -441,7 +585,37 @@ export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase)
     traded = true;
   }
 
-  // Buy gear upgrade or rune if affordable
+  // Trim bloated low-tier potion stacks when carrying plenty of potions
+  if (countPotions(hero, db, 'HP') > 9) {
+    const hpInv = hero.inventory
+      .map((inv) => ({ inv, item: db.items[inv.itemId] }))
+      .filter(({ item }) => item && item.cat === 8 && item.hp > 0)
+      .sort((a, b) => a.item.hp + a.item.mp - (b.item.hp + b.item.mp));
+    for (const { inv, item } of hpInv) {
+      if (countPotions(hero, db, 'HP') <= 9) break;
+      const excess = Math.min(inv.qty, countPotions(hero, db, 'HP') - 9);
+      if (excess > 0 && removeInventoryItem(hero, item.id, excess)) {
+        hero.gold += Math.max(15, Math.round((item.price || 100) * 0.4)) * excess;
+        traded = true;
+      }
+    }
+  }
+  if (countPotions(hero, db, 'MP') > 7) {
+    const mpInv = hero.inventory
+      .map((inv) => ({ inv, item: db.items[inv.itemId] }))
+      .filter(({ item }) => item && item.cat === 8 && item.mp > 0 && item.hp === 0)
+      .sort((a, b) => a.item.mp - b.item.mp);
+    for (const { inv, item } of mpInv) {
+      if (countPotions(hero, db, 'MP') <= 7) break;
+      const excess = Math.min(inv.qty, countPotions(hero, db, 'MP') - 7);
+      if (excess > 0 && removeInventoryItem(hero, item.id, excess)) {
+        hero.gold += Math.max(15, Math.round((item.price || 100) * 0.4)) * excess;
+        traded = true;
+      }
+    }
+  }
+
+  // Buy best unique gear upgrade and/or unique rune if affordable
   const shopPool = db.items
     .filter(
       (it) =>
@@ -449,23 +623,32 @@ export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase)
         ((it.cat >= 1 && it.cat <= 6) || it.cat === 7) &&
         it.price > 0 &&
         hero.level >= it.reqLevel &&
-        hero.gold >= it.price + 110
+        hero.gold >= it.price + 90
     )
     .sort((a, b) => itemPowerScore(b) - itemPowerScore(a));
 
+  let boughtGear = false;
+  let boughtRune = false;
   for (const item of shopPool) {
+    if (hero.gold < item.price + 90) continue;
     if (item.cat === 7) {
+      if (boughtRune || hero.runes.includes(item.id)) continue;
       const hasEmpty = hero.runes.some((r) => r === null);
-      if (hasEmpty) {
+      const weakestSocketScore = Math.min(
+        ...hero.runes.map((rId) => (rId != null && db.items[rId] ? itemPowerScore(db.items[rId]) : 0))
+      );
+      if (hasEmpty || itemPowerScore(item) > weakestSocketScore + 2) {
         hero.gold -= item.price;
         addInventoryItem(hero, item.id, 1);
-        equipBestFromInventory(state, db);
-        pushLog(state, 'LOOT', `Куплена руна: ${item.name} (${item.price} зол.)`);
+        equipBestFromInventory(state, db, hero);
+        pushLog(state, 'LOOT', `${label} купил руну: ${item.name} (${item.price} зол.)`);
         traded = true;
-        break;
+        boughtRune = true;
       }
+      if (boughtGear && boughtRune) break;
       continue;
     }
+    if (boughtGear) continue;
     const slotKey = getSlotKeyForCat(item.cat);
     if (!slotKey) continue;
     const eqId = hero.equipment[slotKey];
@@ -473,16 +656,17 @@ export function buyRecommendedSupplies(state: SimulationState, db: GameDatabase)
     if (itemPowerScore(item) > eqScore + 4) {
       hero.gold -= item.price;
       addInventoryItem(hero, item.id, 1);
-      equipBestFromInventory(state, db);
-      pushLog(state, 'LOOT', `Куплено снаряжение: ${item.name} (${item.price} зол.)`);
+      equipBestFromInventory(state, db, hero);
+      pushLog(state, 'LOOT', `${label} купил снаряжение: ${item.name} (${item.price} зол.)`);
       traded = true;
-      break;
+      boughtGear = true;
+      if (boughtGear && boughtRune) break;
     }
   }
 
   if (traded) {
-    pushLog(state, 'SYSTEM', 'Торговец: припасы и снаряжение обновлены.');
-    soundFx.loot();
+    pushLog(state, 'SYSTEM', `${label}: торговец обновил припасы и снаряжение.`);
+    if (visible) soundFx.loot();
   }
   return traded;
 }
@@ -580,8 +764,17 @@ function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
 }
 
 function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
-  const scale = def.isBoss ? 1.0 : 1 + Math.max(0, mapTier - 1) * 0.03;
+  const scale = def.isBoss
+    ? def.mapHint === mapTier
+      ? mapTier <= 6
+        ? 0.52
+        : mapTier <= 14
+        ? 0.78
+        : 1.0
+      : Math.max(0.42, Math.min(1.0, 0.36 + mapTier * 0.045))
+    : 1 + Math.max(0, mapTier - 1) * 0.03;
   const maxHp = Math.max(45, Math.round(def.hp * scale));
+  const rawDef = Math.max(2, Math.round(def.def * scale));
   return {
     uid: nextUid('mob'),
     defId: def.id,
@@ -596,9 +789,9 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
     hp: maxHp,
     maxHp,
     atk: Math.max(8, Math.round(def.atk * scale)),
-    def: Math.max(2, Math.round(def.def * scale)),
-    xp: Math.max(9, Math.round(def.xp * scale)),
-    gold: Math.max(6, Math.round(def.gold * scale)),
+    def: def.isBoss && mapTier <= 10 ? Math.min(95, rawDef) : rawDef,
+    xp: Math.max(9, Math.round(def.xp * (def.isBoss ? Math.max(0.55, scale) : scale))),
+    gold: Math.max(6, Math.round(def.gold * (def.isBoss ? Math.max(0.55, scale) : scale))),
     aggro: false,
     attackCooldown: 0.4 + Math.random() * 0.5,
     stunTimer: 0,
@@ -611,16 +804,29 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
   };
 }
 
-function selectMonstersForMap(mapId: number, db: GameDatabase): MonsterDef[] {
-  const direct = db.monsters.filter((m) => m.mapHint === mapId);
-  if (direct.length > 0) return direct;
+export function selectMonstersForMap(mapId: number, db: GameDatabase): MonsterDef[] {
+  const caveGuardName = `Страж пещеры ${mapId}`;
+  const direct = db.monsters.filter((m) => m.mapHint === mapId || m.name === caveGuardName);
+  let pool: MonsterDef[];
 
-  const nonBoss = db.monsters.filter((m) => !m.isBoss);
-  const ratio = Math.min(0.95, Math.max(0, (mapId - 1) / 45));
-  const centerIdx = Math.floor(ratio * Math.max(1, nonBoss.length - 4));
-  const pool = nonBoss.slice(Math.max(0, centerIdx), Math.min(nonBoss.length, centerIdx + 4));
+  if (direct.length > 0) {
+    pool = [...direct];
+  } else {
+    const nonBoss = db.monsters.filter((m) => !m.isBoss);
+    const ratio = Math.min(0.95, Math.max(0, (mapId - 1) / 45));
+    const centerIdx = Math.floor(ratio * Math.max(1, nonBoss.length - 4));
+    pool = nonBoss.slice(Math.max(0, centerIdx), Math.min(nonBoss.length, centerIdx + 4));
+  }
 
-  if (mapId >= 6 && (mapId % 4 === 0 || mapId === 44)) {
+  const isBossMap =
+    mapId === 2 ||
+    mapId === 14 ||
+    mapId === 17 ||
+    mapId === 26 ||
+    mapId === 44 ||
+    (mapId >= 3 && (mapId % 3 === 0 || mapId % 4 === 0));
+
+  if (isBossMap && !pool.some((m) => m.isBoss)) {
     const bosses = db.monsters.filter((m) => m.isBoss);
     if (bosses.length > 0) {
       const bIdx = Math.min(bosses.length - 1, Math.floor((mapId / 45) * bosses.length));
@@ -630,54 +836,136 @@ function selectMonstersForMap(mapId: number, db: GameDatabase): MonsterDef[] {
   return pool.length > 0 ? pool : db.monsters.slice(0, 3);
 }
 
-export function loadMapIntoState(
-  state: SimulationState,
-  maps: MapData[],
-  db: GameDatabase,
-  mapId: number,
+function findLargestWalkableComponentTile(
+  map: MapData,
+  preferX: number,
+  preferY: number
+): [number, number] {
+  const w = map.w;
+  const h = map.h;
+  const visited = new Uint8Array(w * h);
+  let bestComponent: number[] = [];
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (map.walk[y]?.[x] !== 1) continue;
+      const startIdx = y * w + x;
+      if (visited[startIdx]) continue;
+
+      const comp: number[] = [startIdx];
+      visited[startIdx] = 1;
+      let head = 0;
+      while (head < comp.length) {
+        const cur = comp[head++];
+        const cx = cur % w;
+        const cy = Math.floor(cur / w);
+        const neighbors = [
+          [cx, cy - 1],
+          [cx, cy + 1],
+          [cx - 1, cy],
+          [cx + 1, cy],
+        ];
+        for (const [nx, ny] of neighbors) {
+          if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+          if (map.walk[ny]?.[nx] !== 1) continue;
+          const nIdx = ny * w + nx;
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            comp.push(nIdx);
+          }
+        }
+      }
+
+      if (comp.length > bestComponent.length) {
+        bestComponent = comp;
+      }
+    }
+  }
+
+  if (bestComponent.length === 0) return [1, 1];
+
+  let bestX = bestComponent[0] % w;
+  let bestY = Math.floor(bestComponent[0] / w);
+  let bestDist = Infinity;
+  for (const idx of bestComponent) {
+    const tx = idx % w;
+    const ty = Math.floor(idx / w);
+    const d = (tx - preferX) * (tx - preferX) + (ty - preferY) * (ty - preferY);
+    if (d < bestDist) {
+      bestDist = d;
+      bestX = tx;
+      bestY = ty;
+    }
+  }
+  return [bestX, bestY];
+}
+
+function resolveLandingForMap(
+  map: MapData,
+  safeId: number,
   spawnX?: number,
   spawnY?: number
-): void {
-  const safeId = Math.max(1, Math.min(maps.length - 1, mapId));
-  const map = maps[safeId];
-  if (!map) return;
-
-  state.currentMapId = safeId;
-  if (!state.visitedMaps.includes(safeId)) {
-    state.visitedMaps.push(safeId);
-  }
-  state.mapClearTimeSec = 0;
-
+): [number, number] {
   const defaultX = Math.floor(map.w / 2);
   const defaultY = Math.floor(map.h / 2);
-  // Every route into Zapolyarye must land in its main connected area.
-  // The old reciprocal portal coordinates could resolve into an isolated ice section.
-  const [hx, hy] = safeId === 18
-    ? findNearestReachable(
-        map,
-        computeReachableMask(map, 10, 10),
-        spawnX ?? 10,
-        spawnY ?? 10
-      )
-    : findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
-  state.hero.x = hx;
-  state.hero.y = hy;
-  if (state.companion) {
-    const [cx, cy] = findNearestReachable(map, reachMaskForCompanion(map, hx, hy), hx - 1, hy);
-    state.companion.hero.x = cx;
-    state.companion.hero.y = cy;
-    state.companion.path = [];
-    state.companion.repathTimer = 0;
-    state.companion.lastMapId = safeId;
-  }
-  state.hero.dir = 2;
-  state.hero.animState = 'IDLE';
-  state.hero.blizzardTimer = 0;
-  state.hero.blizzardPulseTimer = 0;
+  const [cx, cy] =
+    safeId === 18
+      ? findNearestReachable(
+          map,
+          computeReachableMask(map, 10, 10),
+          spawnX ?? 10,
+          spawnY ?? 10
+        )
+      : findNearestWalkable(map, spawnX ?? defaultX, spawnY ?? defaultY);
 
+  let totalWalkable = 0;
+  for (let y = 0; y < map.h; y++) {
+    for (let x = 0; x < map.w; x++) {
+      if (map.walk[y]?.[x] === 1) totalWalkable++;
+    }
+  }
+  if (totalWalkable === 0) return [cx, cy];
+
+  const mask = computeReachableMask(map, cx, cy);
+  let reachCount = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] === 1) reachCount++;
+  }
+
+  const minExpectedReach = Math.max(12, Math.floor(totalWalkable * 0.45));
+  if (reachCount >= minExpectedReach) {
+    return [cx, cy];
+  }
+
+  return findLargestWalkableComponentTile(map, cx, cy);
+}
+
+interface GeneratedMapWorld {
+  hx: number;
+  hy: number;
+  portals: PortalPoint[];
+  npcs: NpcEntity[];
+  enemies: EnemyEntity[];
+  drops: LootDrop[];
+  resources: ResourceNode[];
+}
+
+function buildMapWorldData(
+  maps: MapData[],
+  db: GameDatabase,
+  safeId: number,
+  actorLevel: number,
+  activeQuestIdx: number,
+  questKills: number,
+  spawnX?: number,
+  spawnY?: number,
+  includeQuestRelics = true
+): GeneratedMapWorld {
+  const map = maps[safeId];
+  const [hx, hy] = resolveLandingForMap(map, safeId, spawnX, spawnY);
   const reachMask = computeReachableMask(map, hx, hy);
 
-  state.portals = resolvePortalsForMap(maps, safeId).map((p) => {
+  const portals = resolvePortalsForMap(maps, safeId).map((p) => {
     const [rx, ry] = findNearestReachable(map, reachMask, p.x, p.y);
     return { ...p, x: rx, y: ry };
   });
@@ -706,9 +994,7 @@ export function loadMapIntoState(
       talked: false,
     });
   }
-  state.npcs = npcs;
 
-  // Enemies
   const pool = selectMonstersForMap(safeId, db);
   const regularDefs = pool.filter((m) => !m.isBoss);
   const bossDefs = pool.filter((m) => m.isBoss);
@@ -721,13 +1007,12 @@ export function loadMapIntoState(
     }
   }
 
-  const activeQuestForSpawns = db.quests[state.activeQuestIdx];
+  const activeQuestForSpawns = includeQuestRelics ? db.quests[activeQuestIdx] : undefined;
   const remainingQuestKills =
     activeQuestForSpawns?.targetMap === safeId
-      ? Math.max(0, activeQuestForSpawns.killsNeeded - state.questKills)
+      ? Math.max(0, activeQuestForSpawns.killsNeeded - questKills)
       : 0;
   const baseEnemyCount = safeId === 1 ? 6 : Math.min(16, Math.max(8, Math.floor((map.w * map.h) / 95)));
-  // Quest maps must contain enough enemies to finish the kill objective in one visit.
   const targetEnemyCount = Math.min(16, Math.max(baseEnemyCount, remainingQuestKills));
   const minSpawnDistance = safeId === 1 ? 7.5 : 4.5;
   const occupiedSpawnTiles = new Set(candidatePoints.map(([x, y]) => `${x},${y}`));
@@ -753,12 +1038,9 @@ export function loadMapIntoState(
     }
   }
 
-  // The boss takes the last spawned slot. Comparing against candidatePoints.length
-  // skipped the boss whenever the map had more spawn points than targetEnemyCount.
   const spawnCount = Math.min(targetEnemyCount, candidatePoints.length);
   for (let i = 0; i < spawnCount; i++) {
     const [ex, ey] = candidatePoints[i];
-
     let def: MonsterDef;
     if (i === spawnCount - 1 && bossDefs.length > 0) {
       def = bossDefs[0];
@@ -768,9 +1050,7 @@ export function loadMapIntoState(
     }
     enemies.push(buildEnemyFromDef(def, ex, ey, safeId));
   }
-  state.enemies = enemies;
 
-  // Treasure Chests
   const drops: LootDrop[] = [];
   const chestCount = safeId === 1 ? 1 : 2;
   for (let c = 0; c < chestCount; c++) {
@@ -780,7 +1060,7 @@ export function loadMapIntoState(
       : findNearestReachable(map, reachMask, Math.floor(map.w * 0.7), Math.floor(map.h * 0.7));
     if (Math.hypot(cx - hx, cy - hy) > 3.5) {
       const tierPool = db.items.filter(
-        (it) => it && it.cat >= 1 && it.cat <= 8 && it.reqLevel <= state.hero.level + 4
+        (it) => it && it.cat >= 1 && it.cat <= 8 && it.reqLevel <= actorLevel + 4
       );
       const rewardItem = tierPool.length > 0 ? tierPool[Math.floor(Math.random() * tierPool.length)] : null;
       drops.push({
@@ -794,13 +1074,9 @@ export function loadMapIntoState(
       });
     }
   }
-  state.drops = drops;
 
-  // Harvestable World Resources (Herbs, Quest Relics, Rune Shrines)
   const resources: ResourceNode[] = [];
-  const activeQuest = db.quests[state.activeQuestIdx];
-  const isQuestMap = activeQuest && activeQuest.targetMap === safeId;
-
+  const isQuestMap = Boolean(activeQuestForSpawns && activeQuestForSpawns.targetMap === safeId);
   const nodeDefs: { kind: ResourceNode['kind']; label: string }[] = isQuestMap
     ? [
         { kind: 'RELIC', label: 'Квестовый трофей' },
@@ -817,8 +1093,6 @@ export function loadMapIntoState(
     const rx = Math.max(2, Math.min(map.w - 3, Math.round(map.w * (0.22 + ((r * 0.23) % 0.65)))));
     const ry = Math.max(2, Math.min(map.h - 3, Math.round(map.h * (0.25 + (((r + 1) * 0.27) % 0.6)))));
     const [nx, ny] = findNearestReachable(map, reachMask, rx, ry);
-    // Never omit quest relics just because their generated position is near the entry.
-    // They are mandatory objectives and the bot must be able to collect both on this visit.
     if (isQuestMap || Math.hypot(nx - hx, ny - hy) > 2.5) {
       resources.push({
         uid: nextUid('res'),
@@ -830,7 +1104,167 @@ export function loadMapIntoState(
       });
     }
   }
-  state.resources = resources;
+
+  return { hx, hy, portals, npcs, enemies, drops, resources };
+}
+
+export function ensureQuestObjectivesOnCurrentMap(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase
+): void {
+  const activeQuest = db.quests[state.activeQuestIdx];
+  if (
+    !activeQuest ||
+    !state.questAccepted ||
+    state.questTurnInReady ||
+    state.completedQuests.includes(activeQuest.id) ||
+    activeQuest.targetMap !== state.currentMapId
+  ) {
+    return;
+  }
+
+  const map = maps[state.currentMapId];
+  if (!map) return;
+
+  const reachMask = computeReachableMask(map, state.hero.x, state.hero.y);
+  const neededKills = Math.max(0, activeQuest.killsNeeded - state.questKills);
+  const aliveEnemies = state.enemies.filter((e) => e.hp > 0).length;
+  if (aliveEnemies < neededKills) {
+    const deficit = neededKills - aliveEnemies;
+    const pool = selectMonstersForMap(state.currentMapId, db);
+    const regularDefs = pool.filter((m) => !m.isBoss);
+    const src = regularDefs.length > 0 ? regularDefs : pool;
+    const spawnedPositions: [number, number][] = [];
+    for (let i = 0; i < deficit; i++) {
+      let chosen: [number, number] | null = null;
+      for (let t = 0; t < 160; t++) {
+        const rx = 2 + Math.floor(Math.random() * Math.max(1, map.w - 4));
+        const ry = 2 + Math.floor(Math.random() * Math.max(1, map.h - 4));
+        if (
+          reachMask[ry * map.w + rx] === 1 &&
+          Math.hypot(rx - state.hero.x, ry - state.hero.y) >= 4.0 &&
+          !spawnedPositions.some(([sx, sy]) => sx === rx && sy === ry)
+        ) {
+          chosen = [rx, ry];
+          break;
+        }
+      }
+      if (!chosen) {
+        chosen = findNearestReachable(
+          map,
+          reachMask,
+          Math.floor(map.w * (0.25 + ((i * 0.21) % 0.6))),
+          Math.floor(map.h * (0.25 + (((i + 1) * 0.29) % 0.6)))
+        );
+      }
+      spawnedPositions.push(chosen);
+      const def = src[i % src.length];
+      state.enemies.push(buildEnemyFromDef(def, chosen[0], chosen[1], state.currentMapId));
+    }
+  }
+
+  const neededRelics = Math.max(0, state.questItemsNeeded - state.questItemsFound);
+  const remainingRelics = state.resources.filter((r) => !r.collected && r.kind === 'RELIC').length;
+  if (remainingRelics < neededRelics) {
+    const deficit = neededRelics - remainingRelics;
+    for (let i = 0; i < deficit; i++) {
+      const rx = Math.max(2, Math.min(map.w - 3, Math.round(map.w * (0.24 + ((i * 0.31) % 0.58)))));
+      const ry = Math.max(2, Math.min(map.h - 3, Math.round(map.h * (0.26 + (((i + 1) * 0.37) % 0.56)))));
+      const [nx, ny] = findNearestReachable(map, reachMask, rx, ry);
+      state.resources.push({
+        uid: nextUid('res'),
+        kind: 'RELIC',
+        label: i % 2 === 0 ? 'Квестовый трофей' : 'Древний знак',
+        x: nx,
+        y: ny,
+        collected: false,
+      });
+    }
+  }
+}
+
+export function loadMapIntoState(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  mapId: number,
+  spawnX?: number,
+  spawnY?: number
+): void {
+  const safeId = Math.max(1, Math.min(maps.length - 1, mapId));
+  const map = maps[safeId];
+  if (!map) return;
+
+  const prevMapId = state.currentMapId;
+
+  // Preserve the companion's world independence:
+  // If Тарен stays on prevMapId, freeze remaining enemies/drops/resources into companion.remoteWorld
+  // instead of forcibly teleporting him behind Burhan.
+  if (state.companion && prevMapId !== safeId && state.enemies && state.portals?.length > 0) {
+    if (state.companion.lastMapId === prevMapId) {
+      state.companion.remoteWorld = {
+        mapId: prevMapId,
+        enemies: state.enemies.filter((e) => e.hp > 0),
+        drops: [...state.drops],
+        resources: [...state.resources],
+        npcs: [...state.npcs],
+        portals: [...state.portals],
+        mapClearTimeSec: state.mapClearTimeSec,
+      };
+    }
+  }
+
+  state.currentMapId = safeId;
+  if (!state.visitedMaps.includes(safeId)) {
+    state.visitedMaps.push(safeId);
+  }
+  state.mapClearTimeSec = 0;
+
+  const adoptedCompanionWorld =
+    state.companion?.lastMapId === safeId && state.companion.remoteWorld?.mapId === safeId
+      ? state.companion.remoteWorld
+      : null;
+
+  const [hx, hy] = resolveLandingForMap(map, safeId, spawnX, spawnY);
+  state.hero.x = hx;
+  state.hero.y = hy;
+  state.hero.dir = 2;
+  state.hero.animState = 'IDLE';
+  state.hero.blizzardTimer = 0;
+  state.hero.blizzardPulseTimer = 0;
+
+  if (adoptedCompanionWorld) {
+    state.portals = adoptedCompanionWorld.portals;
+    state.npcs = adoptedCompanionWorld.npcs;
+    state.enemies = adoptedCompanionWorld.enemies;
+    state.drops = adoptedCompanionWorld.drops;
+    state.resources = adoptedCompanionWorld.resources;
+    state.mapClearTimeSec = adoptedCompanionWorld.mapClearTimeSec;
+    state.companion.remoteWorld = null;
+  } else {
+    const world = buildMapWorldData(
+      maps,
+      db,
+      safeId,
+      state.hero.level,
+      state.activeQuestIdx,
+      state.questKills,
+      hx,
+      hy,
+      true
+    );
+    state.portals = world.portals;
+    state.npcs = world.npcs;
+    state.enemies = world.enemies;
+    state.drops = world.drops;
+    state.resources = world.resources;
+    if (state.companion?.lastMapId === safeId) {
+      state.companion.remoteWorld = null;
+    }
+  }
+
+  ensureQuestObjectivesOnCurrentMap(state, maps, db);
 
   state.effects = [];
   state.floatingTexts = [];
@@ -877,12 +1311,12 @@ function reachMaskForCompanion(map: MapData, x: number, y: number): Uint8Array {
 export function createInitialSimulation(maps: MapData[], db: GameDatabase): SimulationState {
   const starterWeapon = db.items.find((i) => i.cat === 1)?.id ?? null;
   const starterArmor = db.items.find((i) => i.cat === 3)?.id ?? null;
-  const hpPot = db.items.find((i) => i.cat === 8 && i.hp > 0)?.id;
-  const mpPot = db.items.find((i) => i.cat === 8 && i.mp > 0)?.id;
+  const hpPot = db.items.find((i) => i.cat === 8 && i.hp > 0 && i.mp === 0)?.id ?? db.items.find((i) => i.cat === 8 && i.hp > 0)?.id;
+  const mpPot = db.items.find((i) => i.cat === 8 && i.mp > 0 && i.hp === 0)?.id ?? db.items.find((i) => i.cat === 8 && i.mp > 0)?.id;
 
-  const inventory = [];
+  const inventory: HeroState['inventory'] = [];
   if (hpPot) inventory.push({ uid: nextUid('inv'), itemId: hpPot, qty: 5 });
-  if (mpPot) inventory.push({ uid: nextUid('inv'), itemId: mpPot, qty: 3 });
+  if (mpPot && mpPot !== hpPot) inventory.push({ uid: nextUid('inv'), itemId: mpPot, qty: 3 });
 
   const hero: HeroState = {
     x: 10,
@@ -946,17 +1380,30 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
       personality: 'SCOUT',
       hero: {
         ...(JSON.parse(JSON.stringify(hero)) as HeroState),
-        x: 8, y: 12, level: 1, xp: 0, xpNext: 120,
-        baseStr: 9, baseAgi: 15, atk: Math.max(18, Math.round(hero.atk * 0.82)),
-        def: Math.max(8, Math.round(hero.def * 0.9)),
-        maxHp: 170, hp: 170, maxMp: 115, mp: 115, gold: 80,
+        x: 11, y: 15, level: 1, xp: 0, xpNext: 120,
+        baseStr: 9, baseAgi: 15, atk: Math.max(18, Math.round(hero.atk * 0.85)),
+        def: Math.max(8, Math.round(hero.def * 0.92)),
+        maxHp: 180, hp: 180, maxMp: 115, mp: 115, gold: 120,
         kills: 0, deaths: 0, questsCompletedCount: 0, chestsOpened: 0, herbsCollected: 0,
-        skillPoints: 0,
+        skillPoints: 1,
         skillLevels: db.skills.map((_, idx) => [3, 13, 15].includes(idx) ? 1 : 0),
         skillCooldowns: db.skills.map(() => 0),
         inventory: JSON.parse(JSON.stringify(inventory)),
       },
       path: [], repathTimer: 0, attackTimer: 0, lastMapId: 1,
+      thought: 'Готов к самостоятельной охоте и прокачке',
+      tactic: 'BALANCED',
+      visitedMaps: [1],
+      travelCooldown: 2,
+      portalLockTimer: 0,
+      lastShopVisitSec: -99,
+      lastGearCheckSec: -99,
+      dodgeCooldownTimer: 0,
+      noProgressTimer: 0,
+      progressBestDist: Infinity,
+      progressGoalId: '',
+      targetUid: '',
+      remoteWorld: null,
     },
     enemies: [],
     drops: [],
@@ -990,40 +1437,50 @@ export function createInitialSimulation(maps: MapData[], db: GameDatabase): Simu
   return state;
 }
 
-function awardXpAndCheckLevel(state: SimulationState, db: GameDatabase, xpGain: number): void {
-  const { hero } = state;
+function awardXpAndCheckLevel(
+  state: SimulationState,
+  db: GameDatabase,
+  xpGain: number,
+  recipient: HeroState = state.hero
+): void {
+  const hero = recipient;
+  const isScout = isCompanionActor(state, hero);
+  const label = actorDisplayName(state, hero);
+  const visible = isActorOnCurrentMap(state, hero);
   hero.xp += xpGain;
   while (hero.xp >= hero.xpNext) {
     hero.xp -= hero.xpNext;
     hero.level += 1;
     hero.xpNext = Math.round(hero.xpNext * 1.38 + 45);
-    hero.baseStr += 3;
-    hero.baseAgi += 2;
+    hero.baseStr += isScout ? 2 : 3;
+    hero.baseAgi += isScout ? 3 : 2;
     hero.skillPoints += 1;
     recomputeHeroStats(hero, db);
     hero.hp = hero.maxHp;
     hero.mp = hero.maxMp;
 
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: hero.x,
-      y: hero.y - 1.0,
-      text: `УРОВЕНЬ ${hero.level}!`,
-      color: '#FBBF24',
-      ttl: 1.6,
-      maxTtl: 1.6,
-    });
-    state.effects.push({
-      id: nextUid('fx'),
-      kind: 'LEVEL_UP',
-      x: hero.x,
-      y: hero.y,
-      radius: 1.8,
-      ttl: 0.9,
-      maxTtl: 0.9,
-    });
-    pushLog(state, 'SYSTEM', `${hero === state.companion?.hero ? 'Напарник' : 'Бурхан'} достиг ${hero.level} уровня! Получено очко навыков.`);
-    soundFx.levelUp();
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: hero.x,
+        y: hero.y - 1.0,
+        text: isScout ? `ТАРЕН УР.${hero.level}!` : `УРОВЕНЬ ${hero.level}!`,
+        color: isScout ? '#38BDF8' : '#FBBF24',
+        ttl: 1.6,
+        maxTtl: 1.6,
+      });
+      state.effects.push({
+        id: nextUid('fx'),
+        kind: 'LEVEL_UP',
+        x: hero.x,
+        y: hero.y,
+        radius: 1.8,
+        ttl: 0.9,
+        maxTtl: 0.9,
+      });
+      soundFx.levelUp();
+    }
+    pushLog(state, 'SYSTEM', `${label} достиг ${hero.level} уровня! Получено очко навыков.`);
   }
 }
 
@@ -1034,7 +1491,7 @@ export function completeCurrentQuest(state: SimulationState, db: GameDatabase): 
   state.completedQuests.push(activeQuest.id);
   state.hero.questsCompletedCount += 1;
   state.hero.gold += activeQuest.goldReward;
-  awardXpAndCheckLevel(state, db, activeQuest.xpReward);
+  awardXpAndCheckLevel(state, db, activeQuest.xpReward, state.hero);
 
   // Bonus quest gear/rune reward
   const rewardPool = db.items.filter(
@@ -1051,6 +1508,7 @@ export function completeCurrentQuest(state: SimulationState, db: GameDatabase): 
       'QUEST',
       `Задание «${activeQuest.name}» сдано! Награда: +${activeQuest.xpReward} XP, +${activeQuest.goldReward} зол., ${gift.name}`
     );
+    equipBestFromInventory(state, db, state.hero);
   } else {
     pushLog(
       state,
@@ -1083,23 +1541,32 @@ function checkQuestReadyState(state: SimulationState, db: GameDatabase): void {
   }
 }
 
-function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: EnemyEntity, killer: HeroState): void {
+function handleEnemyKilled(
+  state: SimulationState,
+  db: GameDatabase,
+  enemy: EnemyEntity,
+  killer: HeroState,
+  dropList: LootDrop[] = state.drops,
+  enemyMapId: number = state.currentMapId
+): void {
   if (enemy.deathHandled) return;
   enemy.deathHandled = true;
   const hero = killer;
   hero.kills += 1;
   hero.gold += enemy.gold;
-  awardXpAndCheckLevel(state, db, enemy.xp);
+  awardXpAndCheckLevel(state, db, enemy.xp, hero);
 
-  state.floatingTexts.push({
-    id: nextUid('ft'),
-    x: enemy.x,
-    y: enemy.y - 0.8,
-    text: `+${enemy.xp} XP · +${enemy.gold}з`,
-    color: '#FDE68A',
-    ttl: 1.2,
-    maxTtl: 1.2,
-  });
+  if (enemyMapId === state.currentMapId) {
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: enemy.x,
+      y: enemy.y - 0.8,
+      text: `+${enemy.xp} XP · +${enemy.gold}з`,
+      color: isCompanionActor(state, hero) ? '#7DD3FC' : '#FDE68A',
+      ttl: 1.2,
+      maxTtl: 1.2,
+    });
+  }
 
   const dropChance = enemy.isBoss ? 0.95 : 0.48;
   if (Math.random() < dropChance) {
@@ -1117,7 +1584,7 @@ function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: Enem
           : candidates.filter((it) => it.cat >= 1 && it.cat <= 6);
       const pool = filtered.length > 0 ? filtered : candidates;
       const item = pool[Math.floor(Math.random() * pool.length)];
-      state.drops.push({
+      dropList.push({
         uid: nextUid('drop'),
         x: enemy.x + (Math.random() - 0.5) * 0.4,
         y: enemy.y + (Math.random() - 0.5) * 0.4,
@@ -1131,7 +1598,7 @@ function handleEnemyKilled(state: SimulationState, db: GameDatabase, enemy: Enem
 
   const activeQuest = db.quests[state.activeQuestIdx];
   if (activeQuest && !state.completedQuests.includes(activeQuest.id)) {
-    if (state.currentMapId === activeQuest.targetMap) {
+    if (enemyMapId === activeQuest.targetMap) {
       state.questKills = Math.min(activeQuest.killsNeeded, state.questKills + 1);
       checkQuestReadyState(state, db);
     }
@@ -1144,7 +1611,9 @@ export function damageEnemy(
   enemy: EnemyEntity,
   rawDamage: number,
   isSkill = false,
-  attacker: HeroState = state.hero
+  attacker: HeroState = state.hero,
+  enemyMapId: number = state.currentMapId,
+  dropList: LootDrop[] = state.drops
 ): void {
   // Dead enemies must never receive more damage or trigger rewards twice.
   if (!enemy || enemy.hp <= 0 || enemy.deathHandled || !Number.isFinite(rawDamage) || rawDamage <= 0) return;
@@ -1164,22 +1633,24 @@ export function damageEnemy(
     hero.hp = Math.min(hero.maxHp, hero.hp + leech);
   }
 
-  state.floatingTexts.push({
-    id: nextUid('ft'),
-    x: enemy.x + (Math.random() - 0.5) * 0.3,
-    y: enemy.y - 0.5,
-    text: isCrit ? `КРИТ ${dmg}!` : `${dmg}`,
-    color: isCrit ? '#F59E0B' : isSkill ? '#38BDF8' : '#F8FAFC',
-    ttl: 0.85,
-    maxTtl: 0.85,
-  });
+  if (enemyMapId === state.currentMapId) {
+    state.floatingTexts.push({
+      id: nextUid('ft'),
+      x: enemy.x + (Math.random() - 0.5) * 0.3,
+      y: enemy.y - 0.5,
+      text: isCrit ? `КРИТ ${dmg}!` : `${dmg}`,
+      color: isCrit ? '#F59E0B' : isSkill ? '#38BDF8' : '#F8FAFC',
+      ttl: 0.85,
+      maxTtl: 0.85,
+    });
 
-  if (isCrit) soundFx.crit();
-  else soundFx.slash();
+    if (isCrit) soundFx.crit();
+    else soundFx.slash();
+  }
 
   if (enemy.hp <= 0) {
     enemy.hp = 0;
-    handleEnemyKilled(state, db, enemy, hero);
+    handleEnemyKilled(state, db, enemy, hero, dropList, enemyMapId);
   }
 }
 
@@ -1196,31 +1667,83 @@ export function performHeroMove(
   hero.dir = dirFromDelta(dx, dy);
 
   const speed = 4.4 * (1 + (hero.moveSpeedBonus || 0) / 100);
-  const nx = hero.x + dx * speed * dt;
-  const ny = hero.y + dy * speed * dt;
+  const stepDist = speed * dt;
+  const nx = hero.x + dx * stepDist;
+  const ny = hero.y + dy * stepDist;
 
   if (isWalkable(map, nx, ny)) {
     hero.x = nx;
     hero.y = ny;
     if (hero.animTimer <= 0) hero.animState = 'WALK';
     revealFogAroundHero(state, map);
-  } else if (dx !== 0 && isWalkable(map, nx, Math.round(hero.y))) {
-    hero.x = nx;
-    hero.y += (Math.round(hero.y) - hero.y) * Math.min(1, dt * 12);
-    if (hero.animTimer <= 0) hero.animState = 'WALK';
-    hero.dir = dx < 0 ? 1 : 3;
-  } else if (dy !== 0 && isWalkable(map, Math.round(hero.x), ny)) {
-    hero.y = ny;
-    hero.x += (Math.round(hero.x) - hero.x) * Math.min(1, dt * 12);
-    if (hero.animTimer <= 0) hero.animState = 'WALK';
-    hero.dir = dy < 0 ? 0 : 2;
+    return;
+  }
+
+  if (dx !== 0) {
+    const ry = Math.round(hero.y);
+    const fy = Math.floor(hero.y);
+    const cy = Math.ceil(hero.y);
+    if (isWalkable(map, nx, ry)) {
+      hero.x = nx;
+      hero.y += (ry - hero.y) * Math.min(1, dt * 14);
+      if (hero.animTimer <= 0) hero.animState = 'WALK';
+      hero.dir = dx < 0 ? 1 : 3;
+      revealFogAroundHero(state, map);
+      return;
+    }
+    const altY = fy !== ry && isWalkable(map, nx, fy) && isWalkable(map, Math.round(hero.x), fy)
+      ? fy
+      : cy !== ry && isWalkable(map, nx, cy) && isWalkable(map, Math.round(hero.x), cy)
+      ? cy
+      : null;
+    if (altY !== null) {
+      hero.y += Math.sign(altY - hero.y) * Math.min(Math.abs(altY - hero.y), stepDist);
+      if (hero.animTimer <= 0) hero.animState = 'WALK';
+      hero.dir = altY < hero.y ? 0 : 2;
+      revealFogAroundHero(state, map);
+      return;
+    }
+  }
+
+  if (dy !== 0) {
+    const rx = Math.round(hero.x);
+    const fx = Math.floor(hero.x);
+    const cx = Math.ceil(hero.x);
+    if (isWalkable(map, rx, ny)) {
+      hero.y = ny;
+      hero.x += (rx - hero.x) * Math.min(1, dt * 14);
+      if (hero.animTimer <= 0) hero.animState = 'WALK';
+      hero.dir = dy < 0 ? 0 : 2;
+      revealFogAroundHero(state, map);
+      return;
+    }
+    const altX = fx !== rx && isWalkable(map, fx, ny) && isWalkable(map, fx, Math.round(hero.y))
+      ? fx
+      : cx !== rx && isWalkable(map, cx, ny) && isWalkable(map, cx, Math.round(hero.y))
+      ? cx
+      : null;
+    if (altX !== null) {
+      hero.x += Math.sign(altX - hero.x) * Math.min(Math.abs(altX - hero.x), stepDist);
+      if (hero.animTimer <= 0) hero.animState = 'WALK';
+      hero.dir = altX < hero.x ? 1 : 3;
+      revealFogAroundHero(state, map);
+    }
   }
 }
 
-function collectDrop(state: SimulationState, db: GameDatabase, dropIdx: number): void {
-  const drop = state.drops[dropIdx];
+function collectDrop(
+  state: SimulationState,
+  db: GameDatabase,
+  dropIdx: number,
+  actor: HeroState = state.hero,
+  dropList: LootDrop[] = state.drops,
+  mapId: number = state.currentMapId
+): void {
+  const drop = dropList[dropIdx];
   if (!drop) return;
-  const { hero } = state;
+  const hero = actor;
+  const label = actorDisplayName(state, hero);
+  const visible = mapId === state.currentMapId;
 
   if (drop.isChest) hero.chestsOpened += 1;
   if (drop.gold > 0) hero.gold += drop.gold;
@@ -1228,17 +1751,22 @@ function collectDrop(state: SimulationState, db: GameDatabase, dropIdx: number):
   if (drop.itemId != null && db.items[drop.itemId]) {
     const item = db.items[drop.itemId];
     addInventoryItem(hero, item.id, 1);
-    pushLog(state, 'LOOT', `${drop.isChest ? 'Сундук' : 'Трофей'}: ${item.name}`);
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: drop.x,
-      y: drop.y - 0.5,
-      text: item.name,
-      color: item.cat === 7 ? '#C084FC' : item.cat === 8 ? '#34D399' : '#FBBF24',
-      ttl: 1.3,
-      maxTtl: 1.3,
-    });
-  } else if (drop.gold > 0) {
+    pushLog(state, 'LOOT', `${label} (${drop.isChest ? 'Сундук' : 'Трофей'}): ${item.name}`);
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: drop.x,
+        y: drop.y - 0.5,
+        text: item.name,
+        color: item.cat === 7 ? '#C084FC' : item.cat === 8 ? '#34D399' : '#FBBF24',
+        ttl: 1.3,
+        maxTtl: 1.3,
+      });
+    }
+    if (item.cat >= 1 && item.cat <= 7) {
+      equipBestFromInventory(state, db, hero);
+    }
+  } else if (drop.gold > 0 && visible) {
     state.floatingTexts.push({
       id: nextUid('ft'),
       x: drop.x,
@@ -1250,60 +1778,77 @@ function collectDrop(state: SimulationState, db: GameDatabase, dropIdx: number):
     });
   }
 
-  soundFx.loot();
-  state.drops.splice(dropIdx, 1);
+  if (visible) soundFx.loot();
+  dropList.splice(dropIdx, 1);
 }
 
-function harvestResource(state: SimulationState, db: GameDatabase, res: ResourceNode): void {
+function harvestResource(
+  state: SimulationState,
+  db: GameDatabase,
+  res: ResourceNode,
+  actor: HeroState = state.hero,
+  mapId: number = state.currentMapId
+): void {
   res.collected = true;
-  const { hero } = state;
+  const hero = actor;
+  const label = actorDisplayName(state, hero);
+  const visible = mapId === state.currentMapId;
   hero.herbsCollected += 1;
 
   if (res.kind === 'HERB') {
-    const hpPot = db.items.find((it) => it && it.cat === 8 && it.hp > 0);
+    const hpPot =
+      db.items.find((it) => it && it.cat === 8 && it.hp > 0 && it.mp === 0) ||
+      db.items.find((it) => it && it.cat === 8 && it.hp > 0);
     if (hpPot) addInventoryItem(hero, hpPot.id, 1);
     hero.hp = Math.min(hero.maxHp, hero.hp + 25);
-    pushLog(state, 'LOOT', 'Получена Трава — запас зелий пополнен.');
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: res.x,
-      y: res.y - 0.5,
-      text: 'Получена Трава',
-      color: '#34D399',
-      ttl: 1.3,
-      maxTtl: 1.3,
-    });
+    pushLog(state, 'LOOT', `${label} собрал Траву — запас зелий пополнен.`);
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: res.x,
+        y: res.y - 0.5,
+        text: 'Получена Трава',
+        color: '#34D399',
+        ttl: 1.3,
+        maxTtl: 1.3,
+      });
+    }
   } else if (res.kind === 'RUNE_SHRINE') {
     const runes = db.items.filter((it) => it && it.cat === 7 && it.reqLevel <= hero.level + 3);
     if (runes.length > 0) {
       const r = runes[Math.floor(Math.random() * runes.length)];
       addInventoryItem(hero, r.id, 1);
-      pushLog(state, 'LOOT', `Алтарь даровал руну: ${r.name}`);
-      state.floatingTexts.push({
-        id: nextUid('ft'),
-        x: res.x,
-        y: res.y - 0.5,
-        text: r.name,
-        color: '#C084FC',
-        ttl: 1.4,
-        maxTtl: 1.4,
-      });
+      pushLog(state, 'LOOT', `${label}: алтарь даровал руну ${r.name}`);
+      if (visible) {
+        state.floatingTexts.push({
+          id: nextUid('ft'),
+          x: res.x,
+          y: res.y - 0.5,
+          text: r.name,
+          color: '#C084FC',
+          ttl: 1.4,
+          maxTtl: 1.4,
+        });
+      }
+      equipBestFromInventory(state, db, hero);
     }
     hero.mp = hero.maxMp;
   } else {
     // Quest relic
     hero.gold += 35;
-    awardXpAndCheckLevel(state, db, 45);
-    pushLog(state, 'QUEST', `Найден предмет задания: ${res.label}`);
-    state.floatingTexts.push({
-      id: nextUid('ft'),
-      x: res.x,
-      y: res.y - 0.5,
-      text: res.label,
-      color: '#FBBF24',
-      ttl: 1.3,
-      maxTtl: 1.3,
-    });
+    awardXpAndCheckLevel(state, db, 45, hero);
+    pushLog(state, 'QUEST', `${label} нашёл предмет задания: ${res.label}`);
+    if (visible) {
+      state.floatingTexts.push({
+        id: nextUid('ft'),
+        x: res.x,
+        y: res.y - 0.5,
+        text: res.label,
+        color: '#FBBF24',
+        ttl: 1.3,
+        maxTtl: 1.3,
+      });
+    }
   }
 
   const activeQuest = db.quests[state.activeQuestIdx];
@@ -1311,13 +1856,13 @@ function harvestResource(state: SimulationState, db: GameDatabase, res: Resource
   if (
     res.kind === 'RELIC' &&
     activeQuest &&
-    state.currentMapId === activeQuest.targetMap &&
+    mapId === activeQuest.targetMap &&
     !state.completedQuests.includes(activeQuest.id)
   ) {
     state.questItemsFound = Math.min(state.questItemsNeeded, state.questItemsFound + 1);
     checkQuestReadyState(state, db);
   }
-  soundFx.loot();
+  if (visible) soundFx.loot();
 }
 
 export function applyVirtualKey(
@@ -1351,10 +1896,12 @@ export function applyVirtualKey(
       usePotion(state, db, 'MP');
       break;
     case 'ATTACK': {
-      if (hero.attackCooldown > 0) break;
+      if (hero.attackCooldown > 0 || (hero.animState === 'CAST' && hero.animTimer > 0.15)) break;
       hero.attackCooldown = 0.42;
       hero.animState = 'ATTACK';
-      hero.animTimer = 0.34;
+      hero.animVariant = undefined;
+      hero.animTimer = 0.36;
+      hero.animDuration = 0.36;
 
       const dirVec: Record<Direction, [number, number]> = {
         0: [0, -1],
@@ -1399,7 +1946,9 @@ export function applyVirtualKey(
       hero.mp -= def.mpCost;
       hero.skillCooldowns[0] = def.cooldown;
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_HEAVY';
+      hero.animTimer = 0.76;
+      hero.animDuration = 0.76;
       soundFx.spell();
       state.effects.push({
         id: nextUid('fx'),
@@ -1426,6 +1975,10 @@ export function applyVirtualKey(
       hero.mp -= def.mpCost;
       hero.skillCooldowns[1] = def.cooldown;
       hero.titanPowerTimer = 18;
+      hero.animState = 'CAST';
+      hero.animVariant = 'SKILL_ULT';
+      hero.animTimer = 0.72;
+      hero.animDuration = 0.72;
       recomputeHeroStats(hero, db);
       soundFx.spell();
       state.effects.push({
@@ -1447,7 +2000,9 @@ export function applyVirtualKey(
       hero.mp -= def.mpCost;
       hero.skillCooldowns[2] = def.cooldown;
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_HEAVY';
+      hero.animTimer = 0.72;
+      hero.animDuration = 0.72;
       soundFx.spell();
       state.effects.push({
         id: nextUid('fx'),
@@ -1489,7 +2044,9 @@ export function applyVirtualKey(
       hero.mp -= def.mpCost;
       hero.skillCooldowns[3] = def.cooldown;
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_MAGIC';
+      hero.animTimer = 0.64;
+      hero.animDuration = 0.64;
       soundFx.spell();
 
       if (target) {
@@ -1549,6 +2106,12 @@ export function applyVirtualKey(
       if (lvl <= 0 || hero.skillCooldowns[4] > 0) break;
       hero.lightningShieldOn = !hero.lightningShieldOn;
       hero.skillCooldowns[4] = 3.0;
+      if (hero.lightningShieldOn) {
+        hero.animState = 'CAST';
+        hero.animVariant = 'SKILL_MAGIC';
+        hero.animTimer = 0.56;
+        hero.animDuration = 0.56;
+      }
       soundFx.spell();
       pushLog(state, 'COMBAT', hero.lightningShieldOn ? 'Включён «Щит молний»' : 'Отключён «Щит молний»');
       break;
@@ -1560,7 +2123,9 @@ export function applyVirtualKey(
       hero.mp -= def.mpCost;
       hero.skillCooldowns[5] = def.cooldown;
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_ULT';
+      hero.animTimer = 0.76;
+      hero.animDuration = 0.76;
       soundFx.spell();
       hero.blizzardTimer = 5;
       hero.blizzardPulseTimer = 0;
@@ -1576,7 +2141,9 @@ export function applyVirtualKey(
       hero.regenerationTimer = 6;
       hero.regenerationPulseTimer = 0;
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_MAGIC';
+      hero.animTimer = 0.6;
+      hero.animDuration = 0.6;
       soundFx.spell();
       state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: hero.x, y: hero.y, radius: 2.0, ttl: 0.8, maxTtl: 0.8 });
       pushLog(state, 'COMBAT', `Запущен «${def.name}» — восстановление здоровья`);
@@ -1594,7 +2161,9 @@ export function applyVirtualKey(
       hero.skillCooldowns[14] = def.cooldown;
       hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_MAGIC';
+      hero.animTimer = 0.64;
+      hero.animDuration = 0.64;
       soundFx.spell();
       state.effects.push({ id: nextUid('fx'), kind: 'ARCANE', x: target.x, y: target.y, radius: 1.8, ttl: 0.65, maxTtl: 0.65 });
       damageEnemy(state, db, target, def.dmg + hero.atk * 1.25 + lvl * 24, true);
@@ -1626,7 +2195,9 @@ export function applyVirtualKey(
       revealFogAroundHero(state, map);
       hero.dir = dirFromDelta(target.x - hero.x, target.y - hero.y);
       hero.animState = 'CAST';
-      hero.animTimer = 0.42;
+      hero.animVariant = 'SKILL_HEAVY';
+      hero.animTimer = 0.68;
+      hero.animDuration = 0.68;
       soundFx.spell();
       state.effects.push({ id: nextUid('fx'), kind: 'SHADOW', x: hero.x, y: hero.y, radius: 1.9, ttl: 0.7, maxTtl: 0.7 });
       for (const enemy of [...state.enemies]) {
@@ -1638,6 +2209,36 @@ export function applyVirtualKey(
       break;
     }
     case 'INTERACT': {
+      // If the bot specifically navigated to enter a portal, match its target portal first
+      // so overlapping waypoint rings never hijack INTERACT into an old map.
+      if (state.botIntent.state === 'TRAVEL_PORTAL') {
+        let intentPortal: PortalPoint | null = null;
+        let intentLabelDist = 1.85;
+        for (const portal of state.portals) {
+          if (portal.dstMapName !== state.botIntent.targetLabel) continue;
+          const distance = Math.hypot(portal.x - hero.x, portal.y - hero.y);
+          if (distance <= intentLabelDist) {
+            intentPortal = portal;
+            intentLabelDist = distance;
+          }
+        }
+        if (!intentPortal) {
+          let intentPortalDist = 1.65;
+          for (const portal of state.portals) {
+            const distance = Math.hypot(portal.x - hero.x, portal.y - hero.y);
+            if (distance <= intentPortalDist) {
+              intentPortal = portal;
+              intentPortalDist = distance;
+            }
+          }
+        }
+        if (intentPortal) {
+          soundFx.portal();
+          loadMapIntoState(state, maps, db, intentPortal.dstMap, intentPortal.dstX, intentPortal.dstY);
+          return;
+        }
+      }
+
       // 1. Chest / Drop
       for (let i = state.drops.length - 1; i >= 0; i--) {
         const drop = state.drops[i];
@@ -1667,6 +2268,7 @@ export function applyVirtualKey(
               completeCurrentQuest(state, db);
             } else {
               state.questAccepted = true;
+              ensureQuestObjectivesOnCurrentMap(state, maps, db);
               const q = db.quests[state.activeQuestIdx];
               pushLog(
                 state,
@@ -1682,7 +2284,7 @@ export function applyVirtualKey(
       // 4. Portal: when waypoint exits overlap, activate the nearest one,
       // not whichever portal happens to appear first in the data array.
       let nearestPortal: PortalPoint | null = null;
-      let nearestPortalDist = 1.55;
+      let nearestPortalDist = 1.65;
       for (const portal of state.portals) {
         const distance = Math.hypot(portal.x - hero.x, portal.y - hero.y);
         if (distance <= nearestPortalDist) {
@@ -1703,164 +2305,750 @@ export function applyVirtualKey(
 }
 
 
-export function updateCompanionAI(state: SimulationState, maps: MapData[], db: GameDatabase, dt: number): void {
-  const companion = state.companion, ally = companion?.hero, map = maps[state.currentMapId];
-  if (!companion || !ally || !map || state.phase !== 'PLAYING' || ally.hp <= 0) return;
+function respawnCompanionAtHub(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  reason: string
+): void {
+  const companion = state.companion;
+  const ally = companion?.hero;
+  if (!companion || !ally) return;
 
-  // Upgrade legacy saved clones into an independent scout without deleting their progress.
+  ally.deaths += 1;
+  ally.hp = ally.maxHp;
+  ally.mp = ally.maxMp;
+  ally.lightningShieldOn = false;
+  ally.titanPowerTimer = 0;
+  recomputeHeroStats(ally, db);
+
+  const hubMap = maps[1];
+  const [rx, ry] = hubMap ? resolveLandingForMap(hubMap, 1, 14, 15) : [14, 15];
+  ally.x = rx;
+  ally.y = ry;
+  companion.lastMapId = 1;
+  companion.path = [];
+  companion.repathTimer = 0;
+  companion.travelCooldown = 4.0;
+  companion.portalLockTimer = 3.0;
+  companion.thought = 'Возродился в Марьиной роще — восстанавливаю силы и припасы';
+
+  if (state.currentMapId === 1) {
+    companion.remoteWorld = null;
+  } else {
+    const world = buildMapWorldData(maps, db, 1, ally.level, -1, 0, rx, ry, false);
+    companion.remoteWorld = {
+      mapId: 1,
+      enemies: world.enemies,
+      drops: world.drops,
+      resources: world.resources,
+      npcs: world.npcs,
+      portals: world.portals,
+      mapClearTimeSec: 0,
+    };
+  }
+  pushLog(state, 'SYSTEM', reason);
+}
+
+function chooseCompanionNextMap(
+  state: SimulationState,
+  maps: MapData[],
+  db: GameDatabase,
+  currentMapId: number,
+  ally: HeroState
+): number | null {
+  const companion = state.companion;
+  const hpPotions = countPotions(ally, db, 'HP');
+  // Need to resupply if out of potions and carrying gold
+  if (hpPotions <= 1 && ally.gold >= 70 && currentMapId !== 1) {
+    return 1;
+  }
+
+  // Max safe map tier grows smoothly with Тарен's own level
+  const maxComfortMap = Math.min(45, Math.max(2, ally.level * 2 + 1));
+  const minComfortMap = Math.max(1, ally.level - 2);
+  const visited = new Set(companion.visitedMaps || [1]);
+  const hopsFromHere = computeMapHops(maps, currentMapId);
+
+  const playable = maps.filter(
+    (m) =>
+      m &&
+      m.id >= 1 &&
+      m.id <= maxComfortMap &&
+      m.walk?.some((row) => row.some((tile) => tile === 1)) &&
+      m.id !== currentMapId &&
+      hopsFromHere.has(m.id)
+  );
+
+  // Prefer closest-hop unvisited maps within level range first so companion enters adjacent new maps
+  const unvisitedTier = playable
+    .filter((m) => !visited.has(m.id) && m.id >= minComfortMap)
+    .sort((a, b) => {
+      const ha = hopsFromHere.get(a.id)?.hops ?? 999;
+      const hb = hopsFromHere.get(b.id)?.hops ?? 999;
+      return ha - hb || a.id - b.id;
+    });
+  if (unvisitedTier.length > 0) return unvisitedTier[0].id;
+
+  const anyUnvisited = playable
+    .filter((m) => !visited.has(m.id))
+    .sort((a, b) => {
+      const ha = hopsFromHere.get(a.id)?.hops ?? 999;
+      const hb = hopsFromHere.get(b.id)?.hops ?? 999;
+      return ha - hb || a.id - b.id;
+    });
+  if (anyUnvisited.length > 0) return anyUnvisited[0].id;
+
+  // Otherwise patrol level-matched hunting grounds different from current map
+  const huntingPool = playable.filter((m) => m.id >= minComfortMap && m.id !== 1);
+  if (huntingPool.length > 0) {
+    return huntingPool[Math.floor(Math.random() * huntingPool.length)].id;
+  }
+  return playable[0]?.id ?? null;
+}
+
+export function updateCompanionAI(state: SimulationState, maps: MapData[], db: GameDatabase, dt: number): void {
+  const companion = state.companion;
+  const ally = companion?.hero;
+  if (!companion || !ally || state.phase !== 'PLAYING') return;
+
+  if (companion.lastMapId == null || companion.lastMapId < 1 || companion.lastMapId >= maps.length) {
+    companion.lastMapId = state.currentMapId;
+  }
+
+  // Upgrade legacy saved clones into a full independent leveling adventurer without wiping progress.
   if (companion.personality !== 'SCOUT') {
-    const hpRatio = ally.hp / Math.max(1, ally.maxHp), mpRatio = ally.mp / Math.max(1, ally.maxMp);
+    const hpRatio = ally.hp / Math.max(1, ally.maxHp);
+    const mpRatio = ally.mp / Math.max(1, ally.maxMp);
     const level = Math.max(1, ally.level || 1);
     companion.name = 'Тарен · Следопыт';
     companion.personality = 'SCOUT';
     ally.baseStr = 9 + (level - 1) * 2;
     ally.baseAgi = 15 + (level - 1) * 3;
-    ally.atk = Math.max(18, Math.round(ally.atk * 0.88));
-    ally.def = Math.max(8, Math.round(ally.def * 0.9));
-    ally.maxHp = Math.round(170 + (level - 1) * 24);
-    ally.maxMp = Math.round(115 + (level - 1) * 9);
+    ally.skillLevels = db.skills.map((_, i) =>
+      ally.skillLevels?.[i] ? ally.skillLevels[i] : [3, 13, 15].includes(i) ? 1 : 0
+    );
+    ally.skillCooldowns = db.skills.map((_, i) => ally.skillCooldowns?.[i] || 0);
+    ally.skillPoints = Math.max(1, ally.skillPoints || 0);
+    recomputeHeroStats(ally, db);
     ally.hp = Math.max(1, Math.round(ally.maxHp * hpRatio));
     ally.mp = Math.round(ally.maxMp * mpRatio);
-    ally.skillLevels = db.skills.map((_, i) => [3, 13, 15].includes(i) ? 1 : 0);
-    ally.skillCooldowns = db.skills.map((_, i) => ally.skillCooldowns?.[i] || 0);
-    ally.skillPoints = 0;
   }
-  if (companion.lastMapId !== state.currentMapId) {
-    companion.lastMapId = state.currentMapId; companion.path = []; companion.repathTimer = 0;
+  if (!companion.visitedMaps) companion.visitedMaps = [companion.lastMapId];
+  if (!companion.visitedMaps.includes(companion.lastMapId)) {
+    companion.visitedMaps.push(companion.lastMapId);
   }
-  companion.attackTimer = Math.max(0, companion.attackTimer - dt);
-  companion.repathTimer = Math.max(0, companion.repathTimer - dt);
-  ally.hp = Math.min(ally.maxHp, ally.hp + (1.5 + ally.level * 0.22) * dt);
-  ally.mp = Math.min(ally.maxMp, ally.mp + (1.6 + ally.level * 0.2) * dt);
-  ally.hurtTimer = Math.max(0, ally.hurtTimer - dt);
-  ally.animTimer = Math.max(0, ally.animTimer - dt);
-  ally.attackCooldown = Math.max(0, ally.attackCooldown - dt);
-  for (let i = 0; i < ally.skillCooldowns.length; i++) ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
 
-  const heroDistance = Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y);
-  const enemyRoutes = buildRouteNetwork(map, ally.x, ally.y, state.enemies
-    .filter(e => e.hp > 0 && (Math.hypot(e.x-ally.x,e.y-ally.y)<=20 || Math.hypot(e.x-state.hero.x,e.y-state.hero.y)<=14))
-    .map(enemy => ({
-      id: enemy.uid,
-      kind: enemy.isBoss ? 'BOSS' as const : 'ENEMY' as const,
-      x: enemy.x, y: enemy.y,
-      urgency: enemy.attackCooldown <= 0.7 ? 16 : 0,
-    })));
-  const targetUid = enemyRoutes[0]?.id;
-  const target = state.enemies.find(e => e.uid === targetUid && e.hp > 0) || null;
-
-  // Self-healing is a separate decision, not a copy of the hero's action.
-  if (ally.hp < ally.maxHp * 0.58 && (ally.skillLevels[13] || 0) > 0 &&
-      (ally.skillCooldowns[13] || 0) <= 0 && ally.mp >= (db.skills[13]?.mpCost || 38)) {
-    const skill = db.skills[13], heal = Math.round(ally.maxHp * 0.32);
-    ally.mp -= skill?.mpCost || 38; ally.skillCooldowns[13] = skill?.cooldown || 18;
-    ally.hp = Math.min(ally.maxHp, ally.hp + heal);
-    state.effects.push({ id: nextUid('fx'), kind: 'HEAL', x: ally.x, y: ally.y, radius: 1.8, ttl: 0.8, maxTtl: 0.8 });
-    state.floatingTexts.push({ id: nextUid('ft'), x: ally.x, y: ally.y - 0.7, text: `+${heal} HP`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
+  if (ally.hp <= 0) {
+    respawnCompanionAtHub(state, maps, db, 'Тарен пал в бою и возродился в Марьиной роще.');
     return;
   }
 
-  if (target && companion.attackTimer <= 0) {
-    const d = Math.hypot(target.x - ally.x, target.y - ally.y);
-    const skillIndex = [3,15].find(i => (ally.skillLevels[i] || 0) > 0 &&
-      (ally.skillCooldowns[i] || 0) <= 0 && ally.mp >= (db.skills[i]?.mpCost || 0));
-    if ((d <= 4.8 && skillIndex !== undefined) || d <= 1.55) {
-      ally.dir = dirFromDelta(target.x - ally.x, target.y - ally.y);
-      ally.animState = 'ATTACK'; companion.attackTimer = 0.62;
-      if (skillIndex !== undefined && d <= 4.8) {
-        const skill = db.skills[skillIndex]; ally.mp -= skill?.mpCost || 0;
-        ally.skillCooldowns[skillIndex] = skill?.cooldown || 5;
-        damageEnemy(state, db, target, (skill?.dmg || 55) + ally.atk * 1.1, true, ally);
-        state.effects.push({ id: nextUid('fx'), kind: 'ICE_LANCE', x: target.x, y: target.y, radius: 1.25, ttl: 0.55, maxTtl: 0.55 });
-      } else damageEnemy(state, db, target, ally.atk, false, ally);
+  const mapId = companion.lastMapId;
+  const map = maps[mapId];
+  if (!map) return;
+
+  const sameMap = mapId === state.currentMapId;
+  if (sameMap && companion.remoteWorld) {
+    companion.remoteWorld = null;
+  }
+  if (!sameMap && (!companion.remoteWorld || companion.remoteWorld.mapId !== mapId)) {
+    const world = buildMapWorldData(maps, db, mapId, ally.level, -1, 0, ally.x, ally.y, false);
+    companion.remoteWorld = {
+      mapId,
+      enemies: world.enemies,
+      drops: world.drops,
+      resources: world.resources,
+      npcs: world.npcs,
+      portals: world.portals,
+      mapClearTimeSec: 0,
+    };
+  }
+
+  const activeEnemies = sameMap ? state.enemies : companion.remoteWorld!.enemies;
+  const activeResources = sameMap ? state.resources : companion.remoteWorld!.resources;
+  const activeDrops = sameMap ? state.drops : companion.remoteWorld!.drops;
+  const activeNpcs = sameMap ? state.npcs : companion.remoteWorld!.npcs;
+  const activePortals = sameMap ? state.portals : companion.remoteWorld!.portals;
+
+  // Timers & natural regeneration
+  companion.attackTimer = Math.max(0, companion.attackTimer - dt);
+  companion.repathTimer = Math.max(0, companion.repathTimer - dt);
+  companion.travelCooldown = Math.max(0, (companion.travelCooldown || 0) - dt);
+  companion.portalLockTimer = Math.max(0, (companion.portalLockTimer || 0) - dt);
+  companion.dodgeCooldownTimer = Math.max(0, (companion.dodgeCooldownTimer || 0) - dt);
+  ally.hurtTimer = Math.max(0, ally.hurtTimer - dt);
+  ally.animTimer = Math.max(0, ally.animTimer - dt);
+  ally.attackCooldown = Math.max(0, ally.attackCooldown - dt);
+  ally.potionCooldown = Math.max(0, ally.potionCooldown - dt);
+  if (ally.titanPowerTimer > 0) {
+    const prev = ally.titanPowerTimer;
+    ally.titanPowerTimer = Math.max(0, ally.titanPowerTimer - dt);
+    if (prev > 0 && ally.titanPowerTimer === 0) recomputeHeroStats(ally, db);
+  }
+  for (let i = 0; i < ally.skillCooldowns.length; i++) {
+    ally.skillCooldowns[i] = Math.max(0, ally.skillCooldowns[i] - dt);
+  }
+  ally.hp = Math.min(ally.maxHp, ally.hp + (1.6 + ally.level * 0.25) * dt);
+  const allyManaRegen = 1.9 + ally.level * 0.25 + (ally.skillLevels[11] || 0) * (db.skills[11]?.dmg ?? 2);
+  ally.mp = Math.min(ally.maxMp, ally.mp + allyManaRegen * dt);
+
+  if ((ally.regenerationTimer || 0) > 0) {
+    ally.regenerationTimer = Math.max(0, (ally.regenerationTimer || 0) - dt);
+    ally.regenerationPulseTimer = (ally.regenerationPulseTimer || 0) - dt;
+    if (ally.regenerationPulseTimer <= 0) {
+      ally.regenerationPulseTimer = 1;
+      const regenLevel = ally.skillLevels[13] || 1;
+      const heal = Math.max(1, Math.round(ally.maxHp * (0.04 + regenLevel * 0.008)));
+      ally.hp = Math.min(ally.maxHp, ally.hp + heal);
+      if (sameMap) {
+        state.effects.push({ id: nextUid('fx'), kind: 'REGEN', x: ally.x, y: ally.y, radius: 1.5, ttl: 0.6, maxTtl: 0.6 });
+      }
+    }
+  }
+
+  // Step remote world simulation independently when Тарен is in another location
+  if (!sameMap && companion.remoteWorld) {
+    const rw = companion.remoteWorld;
+    rw.mapClearTimeSec += dt;
+
+    for (let i = rw.drops.length - 1; i >= 0; i--) {
+      const drop = rw.drops[i];
+      drop.ttl -= dt;
+      if (drop.ttl <= 0 && !drop.isChest) {
+        rw.drops.splice(i, 1);
+        continue;
+      }
+      if (!drop.isChest && Math.hypot(drop.x - ally.x, drop.y - ally.y) <= 0.85) {
+        collectDrop(state, db, i, ally, rw.drops, mapId);
+      }
+    }
+
+    for (let i = rw.enemies.length - 1; i >= 0; i--) {
+      const e = rw.enemies[i];
+      if (e.hp <= 0) {
+        rw.enemies.splice(i, 1);
+        continue;
+      }
+      e.isMoving = false;
+      e.attackAnimTimer = Math.max(0, (e.attackAnimTimer ?? 0) - dt);
+      e.hurtTimer = Math.max(0, e.hurtTimer - dt);
+      e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+      if (e.stunTimer > 0) {
+        e.stunTimer = Math.max(0, e.stunTimer - dt);
+        continue;
+      }
+      const slowMult = e.slowTimer > 0 ? 0.55 : 1.0;
+      if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
+
+      const dist = Math.hypot(ally.x - e.x, ally.y - e.y);
+      if (dist < 6.2) e.aggro = true;
+      else if (dist > 11) e.aggro = false;
+
+      if (e.aggro) {
+        if (dist <= 1.3) {
+          e.dir = dirFromDelta(ally.x - e.x, ally.y - e.y);
+          if (e.attackCooldown <= 0) {
+            e.attackCooldown = e.isBoss ? 1.05 : 1.35;
+            e.attackAnimTimer = e.isBoss ? 0.5 : 0.42;
+            const enemyRaw = e.atk * (0.9 + Math.random() * 0.2);
+            const dmg = Math.max(2, Math.round(enemyRaw - ally.def * 0.55));
+            ally.hp = Math.max(0, ally.hp - dmg);
+            ally.hurtTimer = 0.22;
+            if (ally.hp <= 0) {
+              respawnCompanionAtHub(state, maps, db, `Тарен пал в «${map.name}» и возродился в Марьиной роще.`);
+              return;
+            }
+          }
+        } else {
+          const stepSpeed = (e.isBoss ? 2.55 : 2.35) * slowMult;
+          const vx = (ally.x - e.x) / dist;
+          const vy = (ally.y - e.y) / dist;
+          e.dir = dirFromDelta(vx, vy);
+          const nx = e.x + vx * stepSpeed * dt;
+          const ny = e.y + vy * stepSpeed * dt;
+          if (isWalkable(map, nx, ny)) {
+            e.x = nx; e.y = ny;
+          } else if (isWalkable(map, nx, e.y)) {
+            e.x = nx;
+          } else if (isWalkable(map, e.x, ny)) {
+            e.y = ny;
+          }
+        }
+      }
+    }
+  } else if (sameMap) {
+    // Also auto-pickup nearby non-chest drops on shared map when walking past them
+    for (let i = state.drops.length - 1; i >= 0; i--) {
+      const drop = state.drops[i];
+      if (!drop.isChest && Math.hypot(drop.x - ally.x, drop.y - ally.y) <= 0.78) {
+        collectDrop(state, db, i, ally, state.drops, mapId);
+      }
+    }
+  }
+
+  // Adaptive tactic evaluation
+  const hpRatio = ally.hp / Math.max(1, ally.maxHp);
+  const mpRatio = ally.mp / Math.max(1, ally.maxMp);
+  const nearbyEnemies = activeEnemies.filter((e) => e.hp > 0 && Math.hypot(e.x - ally.x, e.y - ally.y) <= 3.5);
+  const hasBossNearby = nearbyEnemies.some((e) => e.isBoss);
+  const hpPots = countPotions(ally, db, 'HP');
+  const tactic: AdaptiveTactic =
+    hpRatio < 0.48 || (hasBossNearby && hpRatio < 0.72) || hpPots <= 1
+      ? 'CAUTIOUS'
+      : hpRatio > 0.76 && nearbyEnemies.length > 0 && !hasBossNearby
+      ? 'BERSERK'
+      : 'BALANCED';
+  companion.tactic = tactic;
+
+  // 1. Survival: HP potion & Regen skill
+  const hpThreshold = tactic === 'CAUTIOUS' ? 0.76 : 0.65;
+  if (hpRatio < hpThreshold && ally.potionCooldown <= 0 && hpPots > 0) {
+    if (usePotion(state, db, 'HP', ally)) {
+      companion.thought = `Пью зелье лечения (${Math.round(hpRatio * 100)}% HP)`;
+      return;
+    }
+  }
+  if (
+    hpRatio < 0.65 &&
+    (ally.skillLevels[13] || 0) > 0 &&
+    (ally.regenerationTimer || 0) <= 0 &&
+    (ally.skillCooldowns[13] || 0) <= 0 &&
+    ally.mp >= (db.skills[13]?.mpCost || 38)
+  ) {
+    const skill = db.skills[13];
+    ally.mp -= skill?.mpCost || 38;
+    ally.skillCooldowns[13] = skill?.cooldown || 18;
+    ally.regenerationTimer = 6;
+    ally.regenerationPulseTimer = 0;
+    ally.animState = 'CAST';
+    ally.animVariant = 'SKILL_MAGIC';
+    ally.animTimer = 0.58;
+    ally.animDuration = 0.58;
+    const heal = Math.round(ally.maxHp * 0.28);
+    ally.hp = Math.min(ally.maxHp, ally.hp + heal);
+    if (sameMap) {
+      state.effects.push({ id: nextUid('fx'), kind: 'HEAL', x: ally.x, y: ally.y, radius: 1.6, ttl: 0.7, maxTtl: 0.7 });
+      state.floatingTexts.push({ id: nextUid('ft'), x: ally.x, y: ally.y - 0.7, text: `+${heal} HP`, color: '#6EE7B7', ttl: 0.8, maxTtl: 0.8 });
+    }
+    companion.thought = 'Включаю регенерацию';
+    return;
+  }
+
+  // Mana potion when actively fighting
+  if (mpRatio < 0.25 && nearbyEnemies.length > 0 && ally.potionCooldown <= 0 && countPotions(ally, db, 'MP') > 0) {
+    if (usePotion(state, db, 'MP', ally)) {
+      companion.thought = 'Восстанавливаю ману';
       return;
     }
   }
 
-  // The scout leaves formation to collect nearby drops and resources.
-  // Keep route planning bounded when combat creates many drops at once.
-  // Nearby objectives are enough; distant loot remains available for later passes.
-  const routeObjectives = target ? [] : buildRouteNetwork(map, ally.x, ally.y, [
-    ...state.resources.filter(r => !r.collected).map(r => ({
-      id: r.uid,
-      kind: r.kind === 'RELIC' && db.quests[state.activeQuestIdx]?.targetMap === state.currentMapId
-        ? 'QUEST_ITEM' as const : 'RESOURCE' as const,
-      x: r.x, y: r.y,
-    })),
-    ...state.drops.filter(d => !d.isChest || d.itemId !== null || d.gold > 0).map(d => ({
-      id: d.uid, kind: 'LOOT' as const, x: d.x, y: d.y,
-      urgency: d.isChest ? 3 : 0,
-    })),
-  ].sort((a, b) => Math.hypot(a.x - ally.x, a.y - ally.y) - Math.hypot(b.x - ally.x, b.y - ally.y)).slice(0, 16));
-  const bestObjective = routeObjectives[0];
-  const objective = bestObjective
-    ? { x: bestObjective.x, y: bestObjective.y, kind: bestObjective.kind === 'LOOT' ? 'LOOT' as const : 'RESOURCE' as const }
-    : null;
-
-  let goal: {x:number;y:number;stop:number} | null = target
-    ? {x:target.x,y:target.y,stop:1.15}
-    : objective ? {x:objective.x,y:objective.y,stop:0.85}
-    : heroDistance > 10.0 ? {x:state.hero.x,y:state.hero.y,stop:2}
-    : null;
-
-  if (objective && Math.hypot(objective.x-ally.x,objective.y-ally.y) <= 1.5) {
-    const previousHero = state.hero; state.hero = ally;
-    try { applyVirtualKey(state, 'INTERACT', maps, db, dt); }
-    finally { state.hero = previousHero; }
-    companion.path = []; companion.repathTimer = 0; return;
+  // 2. Self-upgrade: spend skill points & equip/absorb best looted/bought gear & runes
+  const enemyInSwingRange = nearbyEnemies.some((e) => Math.hypot(e.x - ally.x, e.y - ally.y) <= 1.85);
+  if (!enemyInSwingRange && state.elapsedSec - (companion.lastGearCheckSec || -99) > 1.5) {
+    companion.lastGearCheckSec = state.elapsedSec;
+    if (ally.skillPoints > 0 && upgradeAdaptiveSkill(state, db, tactic, ally)) {
+      companion.thought = 'Прокачиваю новый навык';
+      return;
+    }
+    if (equipBestFromInventory(state, db, ally)) {
+      companion.thought = 'Усиливаюсь снаряжением и рунами';
+      return;
+    }
   }
 
-  // If no nearby task exists, scout the nearest unexplored reachable cell.
-  if (!goal && !objective) {
-    const seen = new Set(state.exploredCells[map.id] || []);
-    const reachable = computeReachableMask(map, ally.x, ally.y);
-    let best: [number,number] | null = null, bestD = Infinity;
-    for (let y=1;y<map.h-1;y++) for(let x=1;x<map.w-1;x++) {
-      if(reachable[y*map.w+x]!==1 || seen.has(`${x},${y}`)) continue;
-      const d=Math.hypot(x-ally.x,y-ally.y);
-      if(d>4.8 && d<bestD){bestD=d;best=[x,y];}
+  // 3. Kite/retreat when critically low and potion is on cooldown
+  if (hpRatio < 0.36 && nearbyEnemies.length > 0 && ally.potionCooldown > 0 && (companion.dodgeCooldownTimer || 0) <= 0) {
+    companion.dodgeCooldownTimer = 0.9;
+    const threat = nearbyEnemies[0];
+    const awayDx = ally.x - threat.x;
+    const awayDy = ally.y - threat.y;
+    const mag = Math.hypot(awayDx, awayDy) || 1;
+    const destX = Math.max(1, Math.min(map.w - 2, Math.round(ally.x + (awayDx / mag) * 2.5)));
+    const destY = Math.max(1, Math.min(map.h - 2, Math.round(ally.y + (awayDy / mag) * 2.5)));
+    const retreatRoute = buildRouteNetwork(map, ally.x, ally.y, [{ id: 'retreat', kind: 'DANGER', x: destX, y: destY }])[0];
+    if (retreatRoute && retreatRoute.path.length > 0) {
+      companion.path = retreatRoute.path;
+      companion.repathTimer = 0.25;
+      companion.thought = `Отступаю от «${threat.name}»`;
     }
-    // Continue scouting even when the shared fog is already fully revealed.
-    if(!best) {
-      let farthest=4.8;
-      for(let y=1;y<map.h-1;y++) for(let x=1;x<map.w-1;x++) {
-        if(reachable[y*map.w+x]!==1) continue;
-        const d=Math.hypot(x-ally.x,y-ally.y);
-        if(d>farthest){farthest=d;best=[x,y];}
+  }
+
+  // 4. Route planning across all reachable targets on this map
+  const livingEnemies = activeEnemies.filter((e) => e.hp > 0);
+  const uncollectedResources = activeResources.filter((r) => !r.collected);
+  const validDrops = activeDrops.filter((d) => !d.isChest || d.itemId !== null || d.gold > 0);
+  const merchantNpc = activeNpcs.find((n) => n.role === 'MERCHANT') || null;
+  const needsShop =
+    merchantNpc !== null &&
+    (countPotions(ally, db, 'HP') < 4 || countPotions(ally, db, 'MP') < 2 || ally.inventory.length > 9) &&
+    ally.gold >= 70 &&
+    state.elapsedSec - (companion.lastShopVisitSec || -99) > 16;
+
+  // Build route targets
+  const routeTargets = [
+    ...livingEnemies.map((e) => ({
+      id: `e:${e.uid}`,
+      kind: e.isBoss ? ('BOSS' as const) : ('ENEMY' as const),
+      x: e.x,
+      y: e.y,
+      urgency: (e.uid === companion.targetUid ? 14 : 0) + (e.aggro ? 8 : 0),
+    })),
+    ...uncollectedResources.map((r) => ({
+      id: `r:${r.uid}`,
+      kind: r.kind === 'RELIC' && sameMap && db.quests[state.activeQuestIdx]?.targetMap === mapId
+        ? ('QUEST_ITEM' as const)
+        : ('RESOURCE' as const),
+      x: r.x,
+      y: r.y,
+    })),
+    ...validDrops.slice(0, 14).map((d) => ({
+      id: `d:${d.uid}`,
+      kind: 'LOOT' as const,
+      x: d.x,
+      y: d.y,
+      urgency: d.isChest ? 10 : 4,
+    })),
+    ...(needsShop && merchantNpc
+      ? [{ id: `m:${merchantNpc.uid}`, kind: 'MERCHANT' as const, x: merchantNpc.x, y: merchantNpc.y, urgency: 28 }]
+      : []),
+  ];
+
+  const allRoutes = buildRouteNetwork(map, ally.x, ally.y, routeTargets);
+  const reachableEnemies = allRoutes.filter((r) => r.kind === 'ENEMY' || r.kind === 'BOSS');
+  const bestEnemyRoute = reachableEnemies[0] || null;
+  const targetEnemy = bestEnemyRoute
+    ? livingEnemies.find((e) => `e:${e.uid}` === bestEnemyRoute.id) || null
+    : null;
+
+  // Merchant interaction when prioritized & close
+  const merchRoute = allRoutes.find((r) => r.kind === 'MERCHANT');
+  if (needsShop && merchantNpc && nearbyEnemies.length === 0) {
+    const dm = Math.hypot(merchantNpc.x - ally.x, merchantNpc.y - ally.y);
+    if (dm <= 1.85) {
+      companion.lastShopVisitSec = state.elapsedSec;
+      buyRecommendedSupplies(state, db, ally);
+      companion.thought = 'Пополняю зелья и экипировку у торговца';
+      companion.path = [];
+      return;
+    }
+    if (merchRoute && merchRoute.path.length > 0) {
+      companion.path = merchRoute.path;
+      companion.repathTimer = 0.25;
+      companion.thought = 'Иду к торговцу за припасами';
+    }
+  }
+
+  // 5. Combat execution against targetEnemy
+  if (targetEnemy) {
+    companion.targetUid = targetEnemy.uid;
+    const d = Math.hypot(targetEnemy.x - ally.x, targetEnemy.y - ally.y);
+
+    // Choose combat skill
+    if (companion.attackTimer <= 0) {
+      const rangedSkillIdx = [3, 14, 15].find(
+        (i) =>
+          (ally.skillLevels[i] || 0) > 0 &&
+          (ally.skillCooldowns[i] || 0) <= 0 &&
+          ally.mp >= (db.skills[i]?.mpCost || 0) &&
+          (i !== 14 ? d <= 4.9 : d <= 6.0)
+      );
+      const aoeSkillIdx =
+        nearbyEnemies.length >= 2 || targetEnemy.isBoss
+          ? [2, 0].find(
+              (i) =>
+                (ally.skillLevels[i] || 0) > 0 &&
+                (ally.skillCooldowns[i] || 0) <= 0 &&
+                ally.mp >= (db.skills[i]?.mpCost || 0) &&
+                d <= 2.7
+            )
+          : undefined;
+      const buffSkillReady =
+        ally.titanPowerTimer <= 0 &&
+        (ally.skillLevels[1] || 0) > 0 &&
+        (ally.skillCooldowns[1] || 0) <= 0 &&
+        ally.mp >= (db.skills[1]?.mpCost || 35) &&
+        (targetEnemy.isBoss || nearbyEnemies.length >= 2);
+
+      if (buffSkillReady) {
+        const sk = db.skills[1];
+        ally.mp -= sk?.mpCost || 35;
+        ally.skillCooldowns[1] = sk?.cooldown || 30;
+        ally.titanPowerTimer = 18;
+        ally.animState = 'CAST';
+        ally.animVariant = 'SKILL_ULT';
+        ally.animTimer = 0.72;
+        ally.animDuration = 0.72;
+        recomputeHeroStats(ally, db);
+        if (sameMap) {
+          state.effects.push({ id: nextUid('fx'), kind: 'LEVEL_UP', x: ally.x, y: ally.y, radius: 1.3, ttl: 0.6, maxTtl: 0.6 });
+        }
+        companion.thought = `Активирую «${sk?.name || 'Мощь'}»`;
+        return;
+      }
+
+      const activeSkillIdx = aoeSkillIdx ?? rangedSkillIdx;
+      if (activeSkillIdx !== undefined) {
+        const sk = db.skills[activeSkillIdx];
+        const lvl = ally.skillLevels[activeSkillIdx] || 1;
+        ally.mp -= sk?.mpCost || 22;
+        ally.skillCooldowns[activeSkillIdx] = sk?.cooldown || 5;
+        ally.dir = dirFromDelta(targetEnemy.x - ally.x, targetEnemy.y - ally.y);
+        ally.animState = 'CAST';
+        const isHeavyOrUlt = activeSkillIdx === 0 || activeSkillIdx === 2 || activeSkillIdx === 15;
+        ally.animVariant = isHeavyOrUlt ? 'SKILL_HEAVY' : 'SKILL_MAGIC';
+        const castDur = isHeavyOrUlt ? 0.68 : 0.56;
+        ally.animTimer = castDur;
+        ally.animDuration = castDur;
+        companion.attackTimer = 0.58;
+        const skillDmg = (sk?.dmg || 55) + ally.atk * 1.15 + lvl * 22;
+        if (activeSkillIdx === 0 || activeSkillIdx === 2) {
+          for (const e of [...activeEnemies]) {
+            if (e.hp > 0 && Math.hypot(e.x - ally.x, e.y - ally.y) <= 2.8) {
+              if (activeSkillIdx === 2) e.stunTimer = Math.max(e.stunTimer, 2.2);
+              damageEnemy(state, db, e, skillDmg, true, ally, mapId, activeDrops);
+            }
+          }
+          if (sameMap) {
+            state.effects.push({
+              id: nextUid('fx'),
+              kind: activeSkillIdx === 2 ? 'FIRE_NOVA' : 'AVALANCHE',
+              x: ally.x,
+              y: ally.y,
+              radius: 2.5,
+              ttl: 0.55,
+              maxTtl: 0.55,
+            });
+          }
+        } else {
+          if (activeSkillIdx === 15) {
+            const tx = Math.round(targetEnemy.x);
+            const ty = Math.round(targetEnemy.y);
+            const stepOptions: [number, number][] = [[tx, ty - 1], [tx + 1, ty], [tx, ty + 1], [tx - 1, ty]];
+            const landing = stepOptions
+              .filter(([sx, sy]) => isWalkable(map, sx, sy))
+              .sort((a, b) => Math.hypot(a[0] - ally.x, a[1] - ally.y) - Math.hypot(b[0] - ally.x, b[1] - ally.y))[0];
+            if (landing) {
+              ally.x = landing[0];
+              ally.y = landing[1];
+            }
+          }
+          if (activeSkillIdx === 3) targetEnemy.slowTimer = Math.max(targetEnemy.slowTimer, 3.0);
+          damageEnemy(state, db, targetEnemy, skillDmg, true, ally, mapId, activeDrops);
+          if (sameMap) {
+            state.effects.push({
+              id: nextUid('fx'),
+              kind: activeSkillIdx === 15 ? 'SHADOW' : activeSkillIdx === 14 ? 'ARCANE' : 'ICE_LANCE',
+              x: targetEnemy.x,
+              y: targetEnemy.y,
+              radius: activeSkillIdx === 15 ? 1.8 : 1.35,
+              ttl: 0.55,
+              maxTtl: 0.55,
+            });
+          }
+        }
+        companion.thought = `${sk?.name || 'Умение'} -> ${targetEnemy.name}`;
+        return;
+      }
+
+      if (d <= 1.65) {
+        ally.dir = dirFromDelta(targetEnemy.x - ally.x, targetEnemy.y - ally.y);
+        ally.animState = 'ATTACK';
+        ally.animVariant = undefined;
+        ally.animTimer = 0.42;
+        ally.animDuration = 0.42;
+        companion.attackTimer = 0.5;
+        damageEnemy(state, db, targetEnemy, ally.atk, false, ally, mapId, activeDrops);
+        companion.thought = `Бью «${targetEnemy.name}» (${Math.max(0, Math.round(targetEnemy.hp))} HP)`;
+        return;
       }
     }
-    if(best) goal={x:best[0],y:best[1],stop:0.7};
   }
 
-  if (!goal) { companion.path=[]; ally.animState='IDLE'; return; }
+  // 6. Pick movement goal: Enemy > Resource/Loot > Shop > Independent Portal Travel > Explore
+  let movePath: [number, number][] | null = null;
+  let goalLabel = '';
 
-  // Shared path network: one shortest-path tree routes around walls to the current task.
-  if (companion.repathTimer <= 0) {
-    const kind = target ? (target.isBoss ? 'BOSS' : 'ENEMY')
-      : objective?.kind === 'RESOURCE' ? 'RESOURCE'
-      : objective?.kind === 'LOOT' ? 'LOOT'
-      : 'FOLLOW';
-    const route = buildRouteNetwork(map, ally.x, ally.y, [{
-      id: 'companion-current-goal', kind, x: goal.x, y: goal.y,
-      urgency: target && target.attackCooldown <= 0.7 ? 16 : 0,
-    }])[0];
-    companion.path = route?.path || [];
-    companion.repathTimer = 0.18;
+  const nonCombatRoute = allRoutes.find((r) => r.kind === 'QUEST_ITEM' || r.kind === 'RESOURCE' || r.kind === 'LOOT');
+  if (nonCombatRoute && (!targetEnemy || Math.hypot(targetEnemy.x - ally.x, targetEnemy.y - ally.y) > 4.5)) {
+    const dObj = Math.hypot(nonCombatRoute.x - ally.x, nonCombatRoute.y - ally.y);
+    if (dObj <= 1.55) {
+      if (nonCombatRoute.kind === 'LOOT') {
+        const dIdx = activeDrops.findIndex((d) => `d:${d.uid}` === nonCombatRoute.id);
+        if (dIdx !== -1) {
+          collectDrop(state, db, dIdx, ally, activeDrops, mapId);
+          companion.thought = 'Подбираю добычу';
+          companion.path = [];
+          return;
+        }
+      } else {
+        const res = activeResources.find((r) => `r:${r.uid}` === nonCombatRoute.id && !r.collected);
+        if (res) {
+          harvestResource(state, db, res, ally, mapId);
+          companion.thought = `Собираю: ${res.label}`;
+          companion.path = [];
+          return;
+        }
+      }
+    }
+    movePath = nonCombatRoute.path;
+    goalLabel = nonCombatRoute.kind === 'LOOT' ? 'Иду за добычей' : 'Иду к ресурсу';
+  } else if (bestEnemyRoute && targetEnemy) {
+    movePath = bestEnemyRoute.path;
+    goalLabel = `Охочусь на «${targetEnemy.name}»`;
+  } else if (needsShop && merchRoute) {
+    movePath = merchRoute.path;
+    goalLabel = 'Иду к торговцу';
   }
-  while(companion.path.length && Math.hypot(companion.path[0][0]-ally.x,companion.path[0][1]-ally.y)<0.18) companion.path.shift();
-  const waypoint=companion.path[0];
-  if(!waypoint){ally.animState='IDLE';companion.repathTimer=0.04;return;}
-  const dx=waypoint[0]-ally.x,dy=waypoint[1]-ally.y,dist=Math.hypot(dx,dy)||1,step=Math.min(dist,4.9*dt);
-  const nx=ally.x+dx/dist*step,ny=ally.y+dy/dist*step;
-  if(isWalkable(map,nx,ny)){ally.x=nx;ally.y=ny;}
-  else if(isWalkable(map,nx,ally.y))ally.x=nx;
-  else if(isWalkable(map,ally.x,ny))ally.y=ny;
-  else {companion.path=[];companion.repathTimer=0;ally.animState='IDLE';return;}
-  ally.dir=dirFromDelta(dx,dy);ally.animState='WALK';
 
-  // Reveal fog from the companion's actual position, sharing discoveries with the hero.
-  const previousHero=state.hero;state.hero=ally;
-  try { revealFogAroundHero(state,map); } finally { state.hero=previousHero; }
+  // 7. Independent World Travel via Portals when map is cleared (or out of potions!)
+  const mapClearSec = sameMap ? state.mapClearTimeSec : companion.remoteWorld?.mapClearTimeSec || 0;
+  const shouldLeaveForSupplies = hpPots <= 1 && ally.gold >= 70 && mapId !== 1;
+  const readyToTravel =
+    (companion.portalLockTimer || 0) <= 0 &&
+    activePortals.length > 0 &&
+    (shouldLeaveForSupplies ||
+      (reachableEnemies.length === 0 && !nonCombatRoute && mapClearSec > 3.5 && (companion.travelCooldown || 0) <= 0));
+
+  if (!movePath && readyToTravel) {
+    const nextDestMap = chooseCompanionNextMap(state, maps, db, mapId, ally);
+    const hopMapId = nextDestMap !== null ? findNextMapToward(maps, mapId, nextDestMap) : null;
+    const chosenPortal =
+      (hopMapId !== null ? activePortals.find((p) => p.dstMap === hopMapId) : null) ||
+      activePortals[Math.floor(Math.random() * activePortals.length)];
+
+    if (chosenPortal) {
+      const dp = Math.hypot(chosenPortal.x - ally.x, chosenPortal.y - ally.y);
+      if (dp <= 1.35) {
+        const targetMap = maps[chosenPortal.dstMap];
+        if (targetMap) {
+          const [ax, ay] = resolveLandingForMap(targetMap, chosenPortal.dstMap, chosenPortal.dstX, chosenPortal.dstY);
+          ally.x = ax;
+          ally.y = ay;
+          companion.lastMapId = chosenPortal.dstMap;
+          companion.path = [];
+          companion.repathTimer = 0;
+          companion.portalLockTimer = 3.5;
+          companion.travelCooldown = 8.0;
+          if (!companion.visitedMaps.includes(chosenPortal.dstMap)) {
+            companion.visitedMaps.push(chosenPortal.dstMap);
+          }
+          if (chosenPortal.dstMap === state.currentMapId) {
+            companion.remoteWorld = null;
+          } else {
+            const nextWorld = buildMapWorldData(maps, db, chosenPortal.dstMap, ally.level, -1, 0, ax, ay, false);
+            companion.remoteWorld = {
+              mapId: chosenPortal.dstMap,
+              enemies: nextWorld.enemies,
+              drops: nextWorld.drops,
+              resources: nextWorld.resources,
+              npcs: nextWorld.npcs,
+              portals: nextWorld.portals,
+              mapClearTimeSec: 0,
+            };
+          }
+          companion.thought = `Перешёл в «${targetMap.name}»`;
+          pushLog(state, 'BOT', `Тарен самостоятельно перешёл через портал в «${targetMap.name}»`);
+          return;
+        }
+      } else {
+        const pRoute = buildRouteNetwork(map, ally.x, ally.y, [
+          { id: `p:${chosenPortal.dstMap}`, kind: 'PORTAL', x: chosenPortal.x, y: chosenPortal.y },
+        ])[0];
+        if (pRoute && pRoute.path.length > 0) {
+          movePath = pRoute.path;
+          goalLabel = `Иду к порталу -> ${chosenPortal.dstMapName}`;
+        }
+      }
+    }
+  }
+
+  // 8. Patrol / Explore reachable area if waiting for travel cooldown
+  if (!movePath) {
+    const reachable = computeReachableMask(map, ally.x, ally.y);
+    let farthest: [number, number] | null = null;
+    let bestD = 3.5;
+    for (let y = 1; y < map.h - 1; y += 2) {
+      for (let x = 1; x < map.w - 1; x += 2) {
+        if (reachable[y * map.w + x] !== 1) continue;
+        const d = Math.hypot(x - ally.x, y - ally.y);
+        if (d > bestD && d < 14) {
+          bestD = d;
+          farthest = [x, y];
+        }
+      }
+    }
+    if (farthest) {
+      const eRoute = buildRouteNetwork(map, ally.x, ally.y, [
+        { id: 'patrol', kind: 'EXPLORE', x: farthest[0], y: farthest[1] },
+      ])[0];
+      if (eRoute && eRoute.path.length > 0) {
+        movePath = eRoute.path;
+        goalLabel = `Патрулирую «${map.name}»`;
+      }
+    }
+  }
+
+  if (movePath && movePath.length > 0 && (companion.repathTimer <= 0 || companion.path.length === 0)) {
+    companion.path = movePath;
+    companion.repathTimer = 0.28;
+  }
+  if (goalLabel) companion.thought = goalLabel;
+
+  while (
+    companion.path.length > 0 &&
+    Math.hypot(companion.path[0][0] - ally.x, companion.path[0][1] - ally.y) < 0.22
+  ) {
+    companion.path.shift();
+  }
+
+  const waypoint = companion.path[0];
+  if (!waypoint) {
+    if (ally.animTimer <= 0) {
+      ally.animState = ally.hurtTimer > 0 ? 'HURT' : 'IDLE';
+    }
+    companion.repathTimer = 0.05;
+    return;
+  }
+
+  const dx = waypoint[0] - ally.x;
+  const dy = waypoint[1] - ally.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const allySpeed = 4.65 * (1 + (ally.moveSpeedBonus || 0) / 100);
+  const step = Math.min(dist, allySpeed * dt);
+  const nx = ally.x + (dx / dist) * step;
+  const ny = ally.y + (dy / dist) * step;
+
+  if (isWalkable(map, nx, ny)) {
+    ally.x = nx;
+    ally.y = ny;
+  } else if (isWalkable(map, nx, ally.y)) {
+    ally.x = nx;
+  } else if (isWalkable(map, ally.x, ny)) {
+    ally.y = ny;
+  } else {
+    companion.path = [];
+    companion.repathTimer = 0;
+    if (ally.animTimer <= 0) {
+      ally.animState = ally.hurtTimer > 0 ? 'HURT' : 'IDLE';
+    }
+    return;
+  }
+
+  ally.dir = dirFromDelta(dx, dy);
+  if (ally.animTimer <= 0) {
+    ally.animState = 'WALK';
+  }
+
+  if (sameMap) {
+    const previousHero = state.hero;
+    state.hero = ally;
+    try {
+      revealFogAroundHero(state, map);
+    } finally {
+      state.hero = previousHero;
+    }
+  }
 }
 
 export function stepSimulation(
@@ -1897,7 +3085,7 @@ export function stepSimulation(
   if (hero.animTimer > 0) {
     hero.animTimer = Math.max(0, hero.animTimer - dt);
   } else if (chosenKey !== 'UP' && chosenKey !== 'DOWN' && chosenKey !== 'LEFT' && chosenKey !== 'RIGHT') {
-    hero.animState = 'IDLE';
+    hero.animState = hero.hurtTimer > 0 ? 'HURT' : 'IDLE';
   }
 
   hero.hp = Math.min(hero.maxHp, hero.hp + (1.4 + hero.level * 0.25) * dt);
@@ -1986,6 +3174,9 @@ export function stepSimulation(
     }
   }
 
+  // Ensure active quest map never runs dry of quest enemies or relics
+  ensureQuestObjectivesOnCurrentMap(state, maps, db);
+
   for (let i = state.enemies.length - 1; i >= 0; i--) {
     const e = state.enemies[i];
     if (e.hp <= 0) {
@@ -2009,9 +3200,12 @@ export function stepSimulation(
     if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
 
     const companionHero = state.companion?.hero;
+    const companionOnSameMap = Boolean(
+      companionHero && companionHero.hp > 0 && state.companion.lastMapId === state.currentMapId
+    );
     const heroDist = Math.hypot(hero.x - e.x, hero.y - e.y);
-    const companionDist = companionHero && companionHero.hp > 0
-      ? Math.hypot(companionHero.x - e.x, companionHero.y - e.y)
+    const companionDist = companionOnSameMap
+      ? Math.hypot(companionHero!.x - e.x, companionHero!.y - e.y)
       : Infinity;
     const targetActor = companionDist + 0.25 < heroDist ? companionHero! : hero;
     const dist = Math.min(heroDist, companionDist);
@@ -2040,15 +3234,7 @@ export function stepSimulation(
             maxTtl: 0.75,
           });
           if (targetActor.hp <= 0 && targetActor === companionHero) {
-            targetActor.deaths += 1;
-            targetActor.hp = Math.max(1, Math.round(targetActor.maxHp * 0.5));
-            targetActor.mp = targetActor.maxMp;
-            targetActor.lightningShieldOn = false;
-            const [respawnX, respawnY] = findNearestWalkable(map, hero.x - 1, hero.y);
-            targetActor.x = respawnX;
-            targetActor.y = respawnY;
-            state.companion.path = [];
-            pushLog(state, 'SYSTEM', 'Напарник потерял сознание и вернулся к герою.');
+            respawnCompanionAtHub(state, maps, db, 'Тарен пал в бою и возродился в Марьиной роще.');
           } else if (targetActor.hp <= 0) {
             hero.deaths += 1;
             pushLog(state, 'SYSTEM', 'Бурхан пал в бою и возродился в Марьиной роще.');

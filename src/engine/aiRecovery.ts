@@ -81,6 +81,7 @@ export function resetBrainIfIdle(
   memory.reversalCount = 0;
   memory.lastMoveKey = 'NONE';
   memory.lastGoalTag = '';
+  memory.committedObjectiveTag = '';
 
   watch.idleSeconds = 0;
   watch.cooldown = 4.5;
@@ -96,31 +97,13 @@ export function repairCompanionPosition(
 ): void {
   const companion = state.companion;
   const ally = companion?.hero;
-  const map = maps[state.currentMapId];
+  const map = maps[companion?.lastMapId ?? state.currentMapId];
   if (!companion || !ally || !map) return;
 
-  const mapChanged = companion.lastMapId !== state.currentMapId;
   const invalidTile = !isWalkable(map, ally.x, ally.y);
-  const detached = Math.hypot(ally.x - state.hero.x, ally.y - state.hero.y) > 12;
-
-  let disconnected = false;
-  const lastCheck = companionRouteChecks.get(companion) ?? -Infinity;
-  if (!mapChanged && !invalidTile && !detached && state.elapsedSec - lastCheck >= 1.25) {
-    companionRouteChecks.set(companion, state.elapsedSec);
-    const reachable = computeReachableMask(map, state.hero.x, state.hero.y);
-    const ax = Math.round(ally.x);
-    const ay = Math.round(ally.y);
-    disconnected = reachable[ay * map.w + ax] !== 1;
+  if (invalidTile) {
+    const [x, y] = findNearestWalkable(map, ally.x, ally.y);
+    ally.x = x;
+    ally.y = y;
   }
-
-  if (!mapChanged && !invalidTile && !detached && !disconnected) return;
-
-  const [x, y] = findNearestWalkable(map, state.hero.x - 1, state.hero.y);
-  ally.x = x;
-  ally.y = y;
-  ally.animState = 'IDLE';
-  ally.animTimer = 0;
-  companion.path = [];
-  companion.repathTimer = 0;
-  companion.lastMapId = state.currentMapId;
 }

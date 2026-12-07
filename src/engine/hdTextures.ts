@@ -2,12 +2,87 @@ import { AtlasData } from '../types/game';
 
 // Per-sprite Scale2x (EPX) HD Upscaler with strict chroma-key & alpha-fringe cleanup
 
-const rawImages = new Map<number, HTMLImageElement | 'loading' | 'error'>();
+const rawImages = new Map<number, HTMLImageElement | 'loading'>();
+const retryCounts = new Map<number, number>();
 const cleanSheetCache = new Map<number, HTMLCanvasElement>();
 const hdSpriteCache = new Map<number, HTMLCanvasElement>();
 const patternCache = new Map<string, CanvasPattern | null>();
+const textureListeners = new Set<() => void>();
 
 export const HD_SCALE = 2;
+
+let notifyScheduled = false;
+function scheduleTextureNotify(): void {
+  if (notifyScheduled || textureListeners.size === 0) return;
+  notifyScheduled = true;
+  const flush = () => {
+    notifyScheduled = false;
+    for (const cb of textureListeners) cb();
+  };
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(flush);
+  } else {
+    setTimeout(flush, 16);
+  }
+}
+
+export function subscribeTextureReady(cb: () => void): () => void {
+  textureListeners.add(cb);
+  return () => {
+    textureListeners.delete(cb);
+  };
+}
+
+function loadSheetImage(imgId: number): Promise<void> {
+  const existing = rawImages.get(imgId);
+  if (existing instanceof HTMLImageElement && existing.complete && existing.naturalWidth > 0) {
+    return Promise.resolve();
+  }
+  if (existing === 'loading') {
+    return Promise.resolve();
+  }
+
+  rawImages.set(imgId, 'loading');
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      if (img.naturalWidth > 0) {
+        rawImages.set(imgId, img);
+        retryCounts.delete(imgId);
+        scheduleTextureNotify();
+      } else {
+        rawImages.delete(imgId);
+      }
+      resolve();
+    };
+    img.onerror = () => {
+      rawImages.delete(imgId);
+      const attempts = (retryCounts.get(imgId) || 0) + 1;
+      retryCounts.set(imgId, attempts);
+      if (attempts <= 3 && typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          void loadSheetImage(imgId);
+        }, 300 * attempts);
+      }
+      resolve();
+    };
+    img.src = `/game/imgs/img_${String(imgId).padStart(3, '0')}.png`;
+  });
+}
+
+let preloadStarted = false;
+export async function preloadAtlasSheets(atlas: AtlasData): Promise<void> {
+  if (preloadStarted) return;
+  preloadStarted = true;
+
+  const uniqueIds = Array.from(new Set(atlas.sprites.map((sp) => sp[0]))).sort((a, b) => a - b);
+  const batchSize = 12;
+  for (let i = 0; i < uniqueIds.length; i += batchSize) {
+    const batch = uniqueIds.slice(i, i + batchSize);
+    await Promise.all(batch.map((id) => loadSheetImage(id)));
+  }
+}
 
 function getCleanSheet(imgId: number): HTMLCanvasElement | null {
   const cached = cleanSheetCache.get(imgId);
@@ -50,18 +125,9 @@ function getCleanSheet(imgId: number): HTMLCanvasElement | null {
     return c;
   }
 
-  if (raw === 'loading' || raw === 'error') return null;
-
-  rawImages.set(imgId, 'loading');
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    rawImages.set(imgId, img);
-  };
-  img.onerror = () => {
-    rawImages.set(imgId, 'error');
-  };
-  img.src = `/game/imgs/img_${String(imgId).padStart(3, '0')}.png`;
+  if (raw !== 'loading') {
+    void loadSheetImage(imgId);
+  }
   return null;
 }
 
@@ -137,23 +203,29 @@ export function getHdSpriteCanvas(atlas: AtlasData, spriteIdx: number): HTMLCanv
   const sp = atlas.sprites[spriteIdx];
   if (!sp) return null;
   const [imgId, sx, sy, , w, h] = sp;
-  if (sx < 0 || sy < 0 || w <= 0 || h <= 0) return null;
+  if (w <= 0 || h <= 0) return null;
 
   const sheet = getCleanSheet(imgId);
   if (!sheet) return null;
-  const cw = Math.min(w, sheet.width - sx);
-  const ch = Math.min(h, sheet.height - sy);
+
+  // Clamp negative source coordinates cleanly so offset sprites (e.g. Hero/Companion/Monster frames) still render
+  const cropX = Math.max(0, sx);
+  const cropY = Math.max(0, sy);
+  const offsetLeft = cropX - sx;
+  const offsetTop = cropY - sy;
+  const cw = Math.min(w - offsetLeft, sheet.width - cropX);
+  const ch = Math.min(h - offsetTop, sheet.height - cropY);
   if (cw <= 0 || ch <= 0) return null;
 
   const tmp = document.createElement('canvas');
-  tmp.width = cw;
-  tmp.height = ch;
+  tmp.width = w;
+  tmp.height = h;
   const tctx = tmp.getContext('2d');
   if (!tctx) return null;
-  tctx.drawImage(sheet, sx, sy, cw, ch, 0, 0, cw, ch);
+  tctx.drawImage(sheet, cropX, cropY, cw, ch, offsetLeft, offsetTop, cw, ch);
 
-  const srcData = tctx.getImageData(0, 0, cw, ch);
-  const hd = applyScale2xRgba(srcData, cw, ch);
+  const srcData = tctx.getImageData(0, 0, w, h);
+  const hd = applyScale2xRgba(srcData, w, h);
   hdSpriteCache.set(spriteIdx, hd);
   return hd;
 }
