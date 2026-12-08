@@ -38,7 +38,9 @@ export type BotDecisionState =
   | 'MANAGE_GEAR'
   | 'SHOPPING'
   | 'TRAVEL_PORTAL'
-  | 'QUEST_TALK';
+  | 'QUEST_TALK'
+  | 'REST'
+  | 'ASSIST_ALLY';
 
 export type GameWindow = 'NONE' | 'CHARACTER' | 'SKILLS' | 'QUESTS' | 'WORLD_MAP' | 'LOG';
 
@@ -280,6 +282,8 @@ export interface BotIntentInfo {
   targetLabel: string;
   lastKey: VirtualKey;
   pathPreview: [number, number][];
+  /** Enemy the hero is fighting; the companion focuses the same target. */
+  focusUid?: string;
 }
 
 export interface GameDatabase {
