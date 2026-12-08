@@ -8,7 +8,7 @@ import {
   SimulationState,
   VirtualKey,
 } from '../types/game';
-import { computeMapHops, computeReachableMask, findPathAStarFull, isWalkable } from './pathfinding';
+import { computeReachableMask, findPathAStarFull, isWalkable } from './pathfinding';
 import { buildRouteNetwork, PlannedRoute, RouteTarget } from './routePlanner';
 import {
   buyRecommendedSupplies,
@@ -17,9 +17,17 @@ import {
   dirFromDelta,
   equipBestFromInventory,
   pushLog,
-  selectMonstersForMap,
   upgradeAdaptiveSkill,
 } from './rpgEngine';
+import {
+  ALLY_ATTACK_INTERVAL,
+  CombatProfile,
+  DestinationPlan,
+  enemyHitDamage,
+  enemyRisk,
+  planDestination,
+  profileOf,
+} from './aiPlanner';
 
 export interface HumanBotMemory {
   lastMapId: number;
@@ -54,6 +62,14 @@ export interface HumanBotMemory {
   lastPortalAttemptDst: number;
   portalFailCount: number;
   committedObjectiveTag: string;
+  /** hero.deaths seen last tick, to notice a death and remember where it happened */
+  lastDeaths?: number;
+  /** mapId -> game time until which the bot keeps away from that map */
+  avoidMapUntil?: Record<string, number>;
+  /** resting until HP recovers before the next pull */
+  resting?: boolean;
+  /** last destination decision, shown in the bot's thoughts */
+  lastPlanReason?: string;
 }
 
 export function createBotMemory(): HumanBotMemory {
@@ -90,6 +106,10 @@ export function createBotMemory(): HumanBotMemory {
     lastPortalAttemptDst: -1,
     portalFailCount: 0,
     committedObjectiveTag: '',
+    lastDeaths: 0,
+    avoidMapUntil: {},
+    resting: false,
+    lastPlanReason: '',
   };
 }
 
@@ -480,6 +500,21 @@ export function computeHumanBotAction(
 
   const { hero } = state;
 
+  // Remember where the hero died and keep away from that map for a while.
+  if (mem.lastDeaths === undefined) mem.lastDeaths = hero.deaths;
+  if (!mem.avoidMapUntil) mem.avoidMapUntil = {};
+  if (hero.deaths > mem.lastDeaths) {
+    if (mem.lastMapId > 0 && mem.lastMapId !== state.currentMapId) {
+      const prev = mem.avoidMapUntil[mem.lastMapId] ?? 0;
+      // Each repeated death on the same map doubles the stay-away time (up to 40 min of game time).
+      const span = prev > state.elapsedSec ? Math.min(2400, (prev - state.elapsedSec) * 2 + 300) : 300;
+      mem.avoidMapUntil[mem.lastMapId] = state.elapsedSec + span;
+      pushLog(state, 'BOT', `Погиб в этой локации — обхожу её стороной, пока не стану сильнее`);
+    }
+    mem.lastDeaths = hero.deaths;
+    mem.resting = false;
+  }
+
   if (mem.lastMapId !== state.currentMapId) {
     mem.lastMapId = state.currentMapId;
     mem.portalLockTimer = 1.6;
@@ -799,9 +834,26 @@ export function computeHumanBotAction(
   };
 
   // Use true shortest-path reachability from buildRouteNetwork for enemies!
+  // Party context: the companion fights alongside when it is on this map.
+  const ally = state.companion?.hero;
+  const allyHere = Boolean(ally && ally.hp > 0 && state.companion.lastMapId === state.currentMapId);
+  const heroProfile: CombatProfile = profileOf(hero);
+  const partnerProfile: CombatProfile | null = allyHere && ally ? profileOf(ally, ALLY_ATTACK_INTERVAL) : null;
+  const hpPotions = countPotions(hero, db, 'HP');
+  const potionHeal = hero.maxHp * 0.4; // usePotion always restores at least 40% max HP
+
   const allLivingEnemies = state.enemies.filter((e) => e.hp > 0);
+  // An enemy is "unwinnable" if killing it would cost more HP than the hero has plus what
+  // potions can restore. Such enemies (usually bosses of later maps) are never pulled.
+  const winBudget = hero.hp + Math.min(3, hpPotions) * potionHeal * 0.8;
+  const unwinnable = new Set(
+    allLivingEnemies
+      .filter((e) => enemyRisk(heroProfile, e, partnerProfile).taken > winBudget)
+      .map((e) => e.uid)
+  );
   const reachableEnemies = allLivingEnemies
     .filter((e) => routeById.has(`enemy:${e.uid}`))
+    .filter((e) => !unwinnable.has(e.uid) || (e.aggro && Math.hypot(e.x - hero.x, e.y - hero.y) <= 1.6))
     .sort((a, b) => {
       const ra = routeById.get(`enemy:${a.uid}`)!;
       const rb = routeById.get(`enemy:${b.uid}`)!;
@@ -815,8 +867,20 @@ export function computeHumanBotAction(
   const previousTarget = reachableEnemies.find((e) => e.uid === mem.lastTargetUid && !isBlacklisted(`enemy:${e.uid}`)) || null;
   const closestDist = closestEnemy ? Math.hypot(closestEnemy.x - hero.x, closestEnemy.y - hero.y) : Infinity;
   const previousTargetDist = previousTarget ? Math.hypot(previousTarget.x - hero.x, previousTarget.y - hero.y) : Infinity;
+  // Help the companion first when something is hitting it and it is hurt.
+  const allyHpRatio = allyHere && ally ? ally.hp / Math.max(1, ally.maxHp) : 1;
+  const allyAttacker =
+    allyHere && ally && allyHpRatio < 0.7
+      ? reachableEnemies
+          .filter((e) => e.aggro && Math.hypot(e.x - ally.x, e.y - ally.y) <= 1.9)
+          .filter((e) => (routeById.get(`enemy:${e.uid}`)?.distance ?? Infinity) <= 14)
+          .sort((a, b) => a.hp - b.hp)[0] || null
+      : null;
+  const assistingAlly = Boolean(allyAttacker && (!previousTarget || previousTarget.uid !== allyAttacker.uid));
   const nearestEnemy =
-    previousTarget && previousTargetDist <= closestDist + 0.85
+    allyAttacker && !(previousTarget && Math.hypot(previousTarget.x - hero.x, previousTarget.y - hero.y) <= 1.6)
+      ? allyAttacker
+      : previousTarget && previousTargetDist <= closestDist + 0.85
       ? previousTarget
       : closestEnemy;
   const nearestDist = nearestEnemy ? Math.hypot(nearestEnemy.x - hero.x, nearestEnemy.y - hero.y) : Infinity;
@@ -833,11 +897,32 @@ export function computeHumanBotAction(
   const hpThreshold = tactic === 'CAUTIOUS' ? 0.76 : tactic === 'BERSERK' ? 0.58 : 0.70;
   const kiteThreshold = tactic === 'CAUTIOUS' ? 0.40 : 0.28;
 
-  // 1. SURVIVAL: HP Potion
-  if (hpRatio < hpThreshold && hero.potionCooldown <= 0 && countPotions(hero, db, 'HP') > 0) {
+
+  // Enemies actually hitting (or about to hit) the hero, and how hard.
+  const engagedEnemies = allLivingEnemies.filter(
+    (e) => e.aggro && Math.hypot(e.x - hero.x, e.y - hero.y) <= 3.2
+  );
+  const inCombat = engagedEnemies.length > 0;
+  const incomingDps = engagedEnemies
+    .filter((e) => Math.hypot(e.x - hero.x, e.y - hero.y) <= 2.6)
+    .reduce((sum, e) => sum + enemyHitDamage(e.atk, heroProfile) / (e.isBoss ? 1.05 : 1.35), 0);
+
+  // 1. SURVIVAL: HP potion only when it matters. In a fight: before the next few hits could
+  //    become lethal. Out of a fight: natural regen, herbs and rest are free, potions are not.
+  const missingHp = hero.maxHp - hero.hp;
+  const combatDrinkLine = Math.max(incomingDps * 3.2 + hero.maxHp * 0.18, hero.maxHp * (tactic === 'CAUTIOUS' ? 0.5 : 0.4));
+  const shouldDrinkHp =
+    hero.potionCooldown <= 0 &&
+    hpPotions > 0 &&
+    missingHp >= potionHeal * 0.6 &&
+    (inCombat ? hero.hp < combatDrinkLine : hpRatio < 0.3 || (hpRatio < 0.45 && hpPotions >= 8));
+  if (shouldDrinkHp) {
+    mem.resting = false;
     return commitAction(
       'HEAL_POTION',
-      `Здоровье ${Math.round(hpRatio * 100)}% — использую зелье лечения`,
+      inCombat
+        ? `Здоровье ${Math.round(hpRatio * 100)}% под ударами — пью зелье лечения`
+        : `Здоровье ${Math.round(hpRatio * 100)}% — пью зелье, чтобы не терять время`,
       'Лечение',
       'POTION_HP'
     );
@@ -894,7 +979,7 @@ export function computeHumanBotAction(
   }
 
   // 2. SURVIVAL: Kite Retreat
-  if (nearestEnemy && nearestDist < 2.0 && hpRatio < kiteThreshold && hero.potionCooldown > 0) {
+  if (nearestEnemy && nearestDist < 2.0 && hpRatio < kiteThreshold && (hero.potionCooldown > 0 || hpPotions === 0)) {
     mem.kiteUntil = state.elapsedSec + 1.25;
   }
   if (
@@ -923,7 +1008,8 @@ export function computeHumanBotAction(
   }
 
   // 3. MANA SUSTAIN
-  if (mpRatio < 0.25 && nearestDist < 5.0 && hero.potionCooldown <= 0 && countPotions(hero, db, 'MP') > 0) {
+  const fightIsLong = engagedEnemies.some((e) => e.isBoss || e.hp > heroProfile.atk * 6) || engagedEnemies.length >= 3;
+  if (mpRatio < 0.22 && inCombat && fightIsLong && hero.potionCooldown <= 0 && countPotions(hero, db, 'MP') > 0) {
     return commitAction(
       'HEAL_POTION',
       'Восстанавливаю ману для боевых умений',
@@ -1007,15 +1093,30 @@ export function computeHumanBotAction(
   );
 
   // 6 & 7. UNIFIED NEAREST RESOURCE / CHEST / LOOT PICKUP (with commitment lock & mob priority)
+  // Resource value depends on need: herbs heal and add a potion, rune shrines refill mana.
+  const resourceUrgency = (kind: string): number => {
+    if (kind === 'HERB') return hpRatio < 0.6 || hpPotions < 3 ? 8 : 0;
+    if (kind === 'RUNE_SHRINE') return mpRatio < 0.5 ? 8 : 0;
+    return 0;
+  };
+  // While hurt, don't walk into enemies to grab loot.
+  const pickupIsGuarded = (x: number, y: number): boolean =>
+    hpRatio < 0.55 && allLivingEnemies.some((e) => Math.hypot(e.x - x, e.y - y) <= 3.2);
   const activeResources = state.resources
     .filter((r) => !r.collected && routeById.has(`res:${r.uid}`) && !isBlacklisted(`res:${r.uid}`))
     .filter((r) => !needQuestItems || r.kind === 'RELIC')
-    .sort((a, b) => routeById.get(`res:${a.uid}`)!.distance - routeById.get(`res:${b.uid}`)!.distance);
+    .filter((r) => !pickupIsGuarded(r.x, r.y))
+    .sort(
+      (a, b) =>
+        routeById.get(`res:${a.uid}`)!.distance - resourceUrgency(a.kind) -
+        (routeById.get(`res:${b.uid}`)!.distance - resourceUrgency(b.kind))
+    );
   const nearestRes = activeResources[0] || null;
   const nearestResRouteDist = nearestRes ? routeById.get(`res:${nearestRes.uid}`)!.distance : Infinity;
 
   const nearestDrop = [...state.drops]
     .filter((d) => routeById.has(`drop:${d.uid}`) && !isBlacklisted(`drop:${d.uid}`))
+    .filter((d) => !pickupIsGuarded(d.x, d.y))
     .sort((a, b) => routeById.get(`drop:${a.uid}`)!.distance - routeById.get(`drop:${b.uid}`)!.distance)[0] || null;
   const nearestDropRouteDist = nearestDrop ? routeById.get(`drop:${nearestDrop.uid}`)!.distance : Infinity;
 
@@ -1055,8 +1156,8 @@ export function computeHumanBotAction(
       chosenPickup = committedCandidate;
     } else {
       pickupCandidates.sort((a, b) => {
-        const aQuest = a.kind === 'RES' && a.res.kind === 'RELIC' && needQuestItems ? -6 : 0;
-        const bQuest = b.kind === 'RES' && b.res.kind === 'RELIC' && needQuestItems ? -6 : 0;
+        const aQuest = (a.kind === 'RES' && a.res.kind === 'RELIC' && needQuestItems ? -6 : 0) - (a.kind === 'RES' ? resourceUrgency(a.res.kind) : 0);
+        const bQuest = (b.kind === 'RES' && b.res.kind === 'RELIC' && needQuestItems ? -6 : 0) - (b.kind === 'RES' ? resourceUrgency(b.res.kind) : 0);
         return a.routeDist + aQuest - (b.routeDist + bQuest);
       });
       chosenPickup = pickupCandidates[0];
@@ -1065,7 +1166,8 @@ export function computeHumanBotAction(
 
   if (chosenPickup) {
     const isUrgentQuestRelic =
-      chosenPickup.kind === 'RES' && chosenPickup.res.kind === 'RELIC' && needQuestItems;
+      chosenPickup.kind === 'RES' &&
+      ((chosenPickup.res.kind === 'RELIC' && needQuestItems) || resourceUrgency(chosenPickup.res.kind) > 0);
     const isRightHere = chosenPickup.directDist <= 1.48;
     const isCloseOrMapCleared =
       reachableEnemies.length === 0 ||
@@ -1151,6 +1253,20 @@ export function computeHumanBotAction(
 
   // 9. COMBAT (path-aware across the whole reachable map — no blind spot!)
   if (nearestEnemy && !committedToPortal) {
+    state.botIntent.focusUid = nearestEnemy.uid;
+    // Before pulling a new enemy, make sure there is enough HP for that fight.
+    if (!nearestEnemy.aggro && !inCombat) {
+      const cost = enemyRisk(heroProfile, nearestEnemy, partnerProfile).taken / hero.maxHp;
+      const needed = Math.min(0.9, cost * 1.6 + 0.12);
+      if (hpRatio < needed || (mem.resting && hpRatio < Math.min(0.9, needed + 0.25))) {
+        if (hero.potionCooldown <= 0 && hpPotions > 2 && missingHp >= potionHeal) {
+          return commitAction('HEAL_POTION', 'Подлечиваюсь перед следующим боем', 'Лечение', 'POTION_HP');
+        }
+        mem.resting = true;
+        return commitAction('REST', `Восстанавливаю силы перед боем с «${nearestEnemy.name}»`, nearestEnemy.name, 'NONE');
+      }
+      mem.resting = false;
+    }
     if (mem.lastTargetUid !== nearestEnemy.uid) {
       mem.lastTargetUid = nearestEnemy.uid;
       mem.cachedPath = [];
@@ -1191,8 +1307,8 @@ export function computeHumanBotAction(
     const step = followRoute(tag, nearestEnemy.x, nearestEnemy.y, routeById.get(tag));
     if (step) {
       return commitAction(
-        'ENGAGE_ENEMY',
-        `Иду к противнику «${nearestEnemy.name}»`,
+        assistingAlly ? 'ASSIST_ALLY' : 'ENGAGE_ENEMY',
+        assistingAlly ? `Иду на помощь Тарену — бью «${nearestEnemy.name}»` : `Иду к противнику «${nearestEnemy.name}»`,
         nearestEnemy.name,
         step.key,
         step.path,
@@ -1201,132 +1317,66 @@ export function computeHumanBotAction(
     }
   }
 
-  // 10. QUEST TRAVEL & FORWARD-FIRST WORLD EXPLORATION
-  const QUEST_HUB_IDS = new Set([1, 3, 6, 10, 16, 20, 30]);
-  const isPlayableMap = (candidate: MapData | undefined): candidate is MapData =>
-    Boolean(
-      candidate &&
-        candidate.id >= 1 &&
-        candidate.walk?.some((row) => row.some((tile) => tile === 1))
-    );
-
-  // Estimate combat difficulty for any candidate map so hero never blindly steps into
-  // high-tier waypoint teleports (e.g. Map 20/30 at Lv 12) that instantly kill & bounce back to Map 1.
-  const evaluateMapThreat = (mapId: number): { safe: boolean; threatRatio: number; avgAtk: number } => {
-    const pool = selectMonstersForMap(mapId, db);
-    const regulars = pool.filter((m) => !m.isBoss);
-    const sample = regulars.length > 0 ? regulars : pool;
-    if (sample.length === 0) return { safe: true, threatRatio: 0.1, avgAtk: 10 };
-    const scale = 1 + Math.max(0, mapId - 1) * 0.03;
-    const avgHp = sample.reduce((acc, m) => acc + m.hp * scale, 0) / sample.length;
-    const avgAtk = sample.reduce((acc, m) => acc + m.atk * scale, 0) / sample.length;
-    const dmgPerHit = Math.max(2, avgAtk - hero.def * 0.55);
-    const hitsToDie = hero.maxHp / dmgPerHit;
-    const hitsToKill = avgHp / Math.max(6, hero.atk * 1.45);
-    const safe = hitsToDie >= 2.6 && hitsToKill <= 26;
-    const threatRatio = hitsToKill / Math.max(0.5, hitsToDie);
-    return { safe, threatRatio, avgAtk };
-  };
-
+  // 10. WORLD TRAVEL — planned with the threat model (aiPlanner.ts): only through maps the
+  //     party survives, hubs for supplies/quests, new maps in order of difficulty, else grind.
   const validPortals = state.portals.filter(
     (p) => routeById.has(`portal:${p.dstMap}`) && !isBlacklisted(`portal:${p.dstMap}`)
   );
-  const allowedFirstHops = new Set(validPortals.map((p) => p.dstMap));
-  const mapHops = computeMapHops(maps, state.currentMapId, allowedFirstHops);
-
-  const adjacentUnvisitedPortals = validPortals
-    .filter((p) => !state.visitedMaps.includes(p.dstMap) && isPlayableMap(maps[p.dstMap]))
-    .map((p) => ({ portal: p, threat: evaluateMapThreat(p.dstMap) }))
-    .sort((a, b) => {
-      if (a.threat.safe !== b.threat.safe) return a.threat.safe ? -1 : 1;
-      if (a.portal.isWaypoint !== b.portal.isWaypoint) return a.portal.isWaypoint ? 1 : -1;
-      return a.portal.dstMap - b.portal.dstMap;
-    });
-
-  const safeAdjacentUnvisited = adjacentUnvisitedPortals.filter((x) => x.threat.safe);
-
-  const reachableUnvisitedMaps = maps
-    .filter(
-      (candidate) =>
-        isPlayableMap(candidate) &&
-        !state.visitedMaps.includes(candidate.id) &&
-        mapHops.has(candidate.id)
-    )
-    .map((candidate) => {
-      const hopInfo = mapHops.get(candidate.id)!;
-      const threat = evaluateMapThreat(candidate.id);
-      const firstHopThreat = evaluateMapThreat(hopInfo.firstHop);
-      return {
-        map: candidate,
-        hops: hopInfo.hops,
-        firstHop: hopInfo.firstHop,
-        threat,
-        routeSafe: threat.safe && (hopInfo.hops === 1 || firstHopThreat.safe),
-      };
-    })
-    .sort((a, b) => {
-      if (a.routeSafe !== b.routeSafe) return a.routeSafe ? -1 : 1;
-      return a.hops - b.hops || a.threat.avgAtk - b.threat.avgAtk || a.map.id - b.map.id;
-    });
-
-  let targetPortal: PortalPoint | null = null;
+  const avoid = new Set<number>(
+    Object.entries(mem.avoidMapUntil || {})
+      .filter(([, until]) => until > state.elapsedSec)
+      .map(([id]) => Number(id))
+  );
+  const deadlyAggro = allLivingEnemies.some(
+    (e) => unwinnable.has(e.uid) && e.aggro && Math.hypot(e.x - hero.x, e.y - hero.y) <= 5
+  );
+  if (deadlyAggro) {
+    avoid.add(state.currentMapId);
+    mem.avoidMapUntil![state.currentMapId] = state.elapsedSec + 240;
+  }
+  const needSuppliesRun = hpPotions <= 1 && hero.gold >= 120 && !state.npcs.some((n) => n.role === 'MERCHANT');
+  const needQuestGiver = (state.questTurnInReady || !state.questAccepted) && !questNpc;
   const readyToLeaveMap =
     reachableEnemies.length === 0 &&
     state.mapClearTimeSec > 3.0 &&
     mem.portalLockTimer <= 0 &&
     validPortals.length > 0;
-
-  if (readyToLeaveMap) {
-    if (safeAdjacentUnvisited.length > 0) {
-      // 1) If ready to turn in a quest, prefer an adjacent safe unvisited Quest Hub (e.g. 2->3, 4->10, 5->6)
-      if (state.questTurnInReady && !questNpc) {
-        targetPortal =
-          safeAdjacentUnvisited.find((x) => QUEST_HUB_IDS.has(x.portal.dstMap))?.portal ||
-          safeAdjacentUnvisited[0].portal;
-      } else if (
-        activeQuest &&
-        state.questAccepted &&
-        !state.questTurnInReady &&
-        !state.visitedMaps.includes(activeQuest.targetMap)
-      ) {
-        // 2) If active quest points to an unvisited safe adjacent map, enter it directly
-        targetPortal =
-          safeAdjacentUnvisited.find((x) => x.portal.dstMap === activeQuest.targetMap)?.portal ||
-          safeAdjacentUnvisited[0].portal;
-      } else {
-        // 3) Otherwise always advance into a safe adjacent unvisited map (never backtrack to old maps!)
-        targetPortal = safeAdjacentUnvisited[0].portal;
-      }
-    } else if (reachableUnvisitedMaps.some((x) => x.routeSafe)) {
-      // Dead-end or all safe neighbors already cleared: route via shortest safe hops to nearest safe unvisited map
-      const nearestSafe = reachableUnvisitedMaps.find((x) => x.routeSafe)!;
-      targetPortal = validPortals.find((p) => p.dstMap === nearestSafe.firstHop) || null;
-    } else if (adjacentUnvisitedPortals.length > 0) {
-      // Only high-tier unvisited portals remain: pick the least threatening adjacent unvisited portal
-      const leastThreat = [...adjacentUnvisitedPortals].sort(
-        (a, b) => a.threat.avgAtk - b.threat.avgAtk || a.portal.dstMap - b.portal.dstMap
-      )[0];
-      targetPortal = leastThreat.portal;
-    } else if (reachableUnvisitedMaps.length > 0) {
-      const nearestAny = reachableUnvisitedMaps[0];
-      targetPortal = validPortals.find((p) => p.dstMap === nearestAny.firstHop) || null;
-    } else if (state.questTurnInReady && !questNpc) {
-      // World fully visited: return to nearest Quest Hub
-      const nearestHub = [...QUEST_HUB_IDS]
-        .filter((id) => id !== state.currentMapId && mapHops.has(id))
-        .sort((a, b) => (mapHops.get(a)?.hops ?? 999) - (mapHops.get(b)?.hops ?? 999))[0];
-      const hopHub = nearestHub !== undefined ? mapHops.get(nearestHub)?.firstHop ?? null : null;
-      if (hopHub !== null) {
-        targetPortal = validPortals.find((p) => p.dstMap === hopHub) || null;
-      }
-    } else if (activeQuest && activeQuest.targetMap !== state.currentMapId) {
-      const nextHop = mapHops.get(activeQuest.targetMap)?.firstHop ?? null;
-      if (nextHop !== null) {
-        targetPortal = validPortals.find((p) => p.dstMap === nextHop) || null;
-      }
-    }
+  let destination: DestinationPlan | null = null;
+  if (validPortals.length > 0 && (readyToLeaveMap || needSuppliesRun || deadlyAggro || avoid.has(state.currentMapId))) {
+    destination = planDestination({
+      maps,
+      db,
+      fromMapId: state.currentMapId,
+      actor: heroProfile,
+      partner: allyHere ? partnerProfile : null,
+      potions: hpPotions,
+      visited: state.visitedMaps,
+      questTargetMap:
+        activeQuest && state.questAccepted && !state.questTurnInReady ? activeQuest.targetMap : null,
+      wantHub: needSuppliesRun ? 'SUPPLIES' : needQuestGiver && readyToLeaveMap ? 'QUEST_TURN_IN' : null,
+      avoid,
+      currentCleared: readyToLeaveMap,
+    });
   }
-
+  const leaveNow =
+    destination &&
+    (readyToLeaveMap || destination.reason === 'SUPPLIES' || destination.reason === 'RETREAT');
+  let targetPortal: PortalPoint | null = leaveNow
+    ? validPortals.find((p) => p.dstMap === destination!.nextHop) || null
+    : null;
+  if (destination && targetPortal && mem.lastPlanReason !== `${destination.reason}:${destination.targetMap}`) {
+    mem.lastPlanReason = `${destination.reason}:${destination.targetMap}`;
+    const why: Record<string, string> = {
+      SUPPLIES: 'за припасами к торговцу',
+      QUEST_TURN_IN: 'к квестовому NPC',
+      QUEST: 'в локацию задания',
+      EXPLORE: 'в новую локацию по силам',
+      GRIND: 'на лучшую для прокачки локацию',
+      RETREAT: 'отступаю в безопасную локацию',
+      REGROUP: 'к напарнику',
+    };
+    pushLog(state, 'BOT', `Маршрут: ${maps[destination.targetMap]?.name ?? destination.targetMap} — ${why[destination.reason]}`);
+  }
   if (targetPortal) {
     const dPortal = Math.hypot(targetPortal.x - hero.x, targetPortal.y - hero.y);
     if (dPortal <= 1.48) {

@@ -23,9 +23,21 @@ import {
   findNearestWalkable,
   findNextMapToward,
   findPathAStarFull,
+  findPathAStar,
   isWalkable,
 } from './pathfinding';
 import { buildRouteNetwork } from './routePlanner';
+import {
+  ALLY_ATTACK_INTERVAL,
+  HERO_ATTACK_INTERVAL,
+  loadoutValue,
+  mapNeighbors,
+  optimizeRunes,
+  profileOf,
+  assessMapThreat,
+  referenceEnemy,
+  routesFrom,
+} from './aiPlanner';
 
 let uidCounter = 1;
 export function nextUid(prefix: string): string {
@@ -283,6 +295,11 @@ export function equipBestFromInventory(
   const label = actorDisplayName(state, hero);
   const visible = isActorOnCurrentMap(state, hero);
   let changed = false;
+  // Items are judged by what they do for THIS character against the monsters of its current map.
+  const isAlly = isCompanionActor(state, hero);
+  const ref = referenceEnemy(db, isAlly ? state.companion.lastMapId : state.currentMapId);
+  const interval = isAlly ? ALLY_ATTACK_INTERVAL : HERO_ATTACK_INTERVAL;
+  const valueNow = () => loadoutValue(hero, db, ref, interval);
 
   // 1. Equip strongest available gear per slot
   for (const inv of [...hero.inventory]) {
@@ -293,10 +310,10 @@ export function equipBestFromInventory(
     if (!slotKey) continue;
 
     const currentId = hero.equipment[slotKey];
-    const currentScore = currentId != null && db.items[currentId] ? itemPowerScore(db.items[currentId]) : -1;
-    const newScore = itemPowerScore(item);
+    const currentScore = currentId != null && db.items[currentId] ? valueNow() : -1;
+    const newScore = loadoutValue(hero, db, ref, interval, { equipment: { ...hero.equipment, [slotKey]: item.id } });
 
-    if (newScore > currentScore) {
+    if (newScore > currentScore * 1.002) {
       if (removeInventoryItem(hero, item.id, 1)) {
         if (currentId != null) addInventoryItem(hero, currentId, 1);
         hero.equipment[slotKey] = item.id;
@@ -316,8 +333,9 @@ export function equipBestFromInventory(
     const slotKey = getSlotKeyForCat(item.cat);
     if (!slotKey) continue;
     const currentId = hero.equipment[slotKey];
-    const currentScore = currentId != null && db.items[currentId] ? itemPowerScore(db.items[currentId]) : -1;
-    if (itemPowerScore(item) <= currentScore) {
+    if (currentId == null) continue;
+    const currentScore = valueNow();
+    if (loadoutValue(hero, db, ref, interval, { equipment: { ...hero.equipment, [slotKey]: item.id } }) <= currentScore) {
       const qty = inv.qty;
       if (removeInventoryItem(hero, item.id, qty)) {
         const gain = Math.max(10, Math.round((item.price || 40) * 0.35)) * qty;
@@ -349,41 +367,42 @@ export function equipBestFromInventory(
     }
   }
 
-  // 4. Socket unique runes from inventory (one of each kind) and upgrade weaker slots
-  const runeCandidates = [...hero.inventory]
+  // 4. Choose the best set of unique runes (socketed + bag) for this character's stats.
+  const bagRunes = hero.inventory
     .map((inv) => db.items[inv.itemId])
     .filter((item): item is ItemDef => Boolean(item && item.cat === 7 && hero.level >= item.reqLevel))
-    .sort((a, b) => itemPowerScore(b) - itemPowerScore(a));
-
-  for (const item of runeCandidates) {
-    if (hero.runes.includes(item.id)) continue;
-
-    const emptySocket = hero.runes.findIndex((r) => r === null);
-    if (emptySocket !== -1) {
-      if (removeInventoryItem(hero, item.id, 1)) {
-        hero.runes[emptySocket] = item.id;
-        changed = true;
-        pushLog(state, 'LOOT', `${label}: руна вставлена в гнездо ${emptySocket + 1} (${item.name})`);
-      }
-      continue;
+    .map((item) => item.id);
+  if (bagRunes.length > 0) {
+    const socketed = hero.runes.filter((r): r is number => r != null);
+    const before = valueNow();
+    const best = optimizeRunes(hero, db, ref, interval, [...socketed, ...bagRunes]);
+    if (best.value > before * 1.003) {
+      const removed = socketed.filter((id) => !best.runes.includes(id));
+      const added = best.runes.filter((id): id is number => id != null && !socketed.includes(id));
+      for (const id of added) removeInventoryItem(hero, id, 1);
+      for (const id of removed) addInventoryItem(hero, id, 1);
+      hero.runes = best.runes;
+      changed = true;
+      const names = added.map((id) => db.items[id]?.name).join(', ');
+      pushLog(state, 'LOOT', `${label}: руны подобраны под характеристики (+${Math.round((best.value / before - 1) * 100)}% силы): ${names}`);
     }
+  }
 
-    let weakestIdx = -1;
-    let weakestScore = Infinity;
-    hero.runes.forEach((rId, idx) => {
-      const rScore = rId != null && db.items[rId] ? itemPowerScore(db.items[rId]) : 0;
-      if (rScore < weakestScore) {
-        weakestScore = rScore;
-        weakestIdx = idx;
-      }
-    });
-    if (weakestIdx !== -1 && itemPowerScore(item) > weakestScore) {
-      const oldId = hero.runes[weakestIdx];
-      if (removeInventoryItem(hero, item.id, 1)) {
-        if (oldId != null) addInventoryItem(hero, oldId, 1);
-        hero.runes[weakestIdx] = item.id;
+  // 4b. Spare runes the partner would socket go to the partner instead of being absorbed.
+  const partner = isAlly ? state.hero : state.companion?.hero;
+  if (partner && partner.hp > 0 && state.companion.lastMapId === state.currentMapId) {
+    const pRef = referenceEnemy(db, state.currentMapId);
+    const pInterval = isAlly ? HERO_ATTACK_INTERVAL : ALLY_ATTACK_INTERVAL;
+    for (const inv of [...hero.inventory]) {
+      const item = db.items[inv.itemId];
+      if (!item || item.cat !== 7 || partner.runes.includes(item.id) || partner.level < item.reqLevel) continue;
+      const pBefore = loadoutValue(partner, db, pRef, pInterval);
+      const pBest = optimizeRunes(partner, db, pRef, pInterval, [...partner.runes.filter((r): r is number => r != null), item.id]);
+      if (pBest.value > pBefore * 1.01 && pBest.runes.includes(item.id) && removeInventoryItem(hero, item.id, 1)) {
+        addInventoryItem(partner, item.id, 1);
+        pushLog(state, 'LOOT', `${label} передал руну «${item.name}» напарнику — ему она полезнее`);
+        equipBestFromInventory(state, db, partner);
         changed = true;
-        pushLog(state, 'LOOT', `${label}: руна усилена (${item.name})`);
       }
     }
   }
@@ -763,8 +782,12 @@ function resolvePortalsForMap(maps: MapData[], mapId: number): PortalPoint[] {
   return result;
 }
 
-function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
-  const scale = def.isBoss
+/** Maps that host the quest NPC and the merchant. */
+export const HUB_MAP_IDS: readonly number[] = [1, 3, 6, 10, 16, 20, 30];
+
+/** Stat multiplier a monster definition gets on a given map (shared with the AI threat model). */
+export function monsterScaleForMap(def: MonsterDef, mapTier: number): number {
+  return def.isBoss
     ? def.mapHint === mapTier
       ? mapTier <= 6
         ? 0.52
@@ -773,6 +796,22 @@ function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: numbe
         : 1.0
       : Math.max(0.42, Math.min(1.0, 0.36 + mapTier * 0.045))
     : 1 + Math.max(0, mapTier - 1) * 0.03;
+}
+
+/** Spawned stats of a monster on a map: the same numbers buildEnemyFromDef uses. */
+export function monsterStatsForMap(def: MonsterDef, mapTier: number): { hp: number; atk: number; def: number; xp: number } {
+  const scale = monsterScaleForMap(def, mapTier);
+  const rawDef = Math.max(2, Math.round(def.def * scale));
+  return {
+    hp: Math.max(45, Math.round(def.hp * scale)),
+    atk: Math.max(8, Math.round(def.atk * scale)),
+    def: def.isBoss && mapTier <= 10 ? Math.min(95, rawDef) : rawDef,
+    xp: Math.max(9, Math.round(def.xp * (def.isBoss ? Math.max(0.55, scale) : scale))),
+  };
+}
+
+function buildEnemyFromDef(def: MonsterDef, x: number, y: number, mapTier: number): EnemyEntity {
+  const scale = monsterScaleForMap(def, mapTier);
   const maxHp = Math.max(45, Math.round(def.hp * scale));
   const rawDef = Math.max(2, Math.round(def.def * scale));
   return {
@@ -971,7 +1010,7 @@ function buildMapWorldData(
   });
 
   const npcs: NpcEntity[] = [];
-  const isHub = [1, 3, 6, 10, 16, 20, 30].includes(safeId);
+  const isHub = HUB_MAP_IDS.includes(safeId);
   if (isHub) {
     const [qx, qy] = findNearestReachable(map, reachMask, Math.max(3, hx - 3), Math.max(3, hy - 1));
     npcs.push({
@@ -1201,7 +1240,17 @@ export function loadMapIntoState(
   // Preserve the companion's world independence:
   // If Тарен stays on prevMapId, freeze remaining enemies/drops/resources into companion.remoteWorld
   // instead of forcibly teleporting him behind Burhan.
-  if (state.companion && prevMapId !== safeId && state.enemies && state.portals?.length > 0) {
+  const allyHero = state.companion?.hero;
+  const travelsWithParty = Boolean(
+    state.companion &&
+      allyHero &&
+      prevMapId !== safeId &&
+      state.companion.lastMapId === prevMapId &&
+      allyHero.hp > 0 &&
+      state.hero.hp > 0 &&
+      Math.hypot(allyHero.x - state.hero.x, allyHero.y - state.hero.y) <= 14
+  );
+  if (state.companion && prevMapId !== safeId && state.enemies && state.portals?.length > 0 && !travelsWithParty) {
     if (state.companion.lastMapId === prevMapId) {
       state.companion.remoteWorld = {
         mapId: prevMapId,
@@ -1233,6 +1282,19 @@ export function loadMapIntoState(
   state.hero.animState = 'IDLE';
   state.hero.blizzardTimer = 0;
   state.hero.blizzardPulseTimer = 0;
+
+  // The party moves together: Тарен steps through the portal right behind Бурхан.
+  if (travelsWithParty && allyHero) {
+    const [ax, ay] = findNearestWalkable(map, Math.round(hx) + 1, Math.round(hy));
+    allyHero.x = ax;
+    allyHero.y = ay;
+    state.companion.lastMapId = safeId;
+    state.companion.remoteWorld = null;
+    state.companion.path = [];
+    state.companion.repathTimer = 0;
+    state.companion.portalLockTimer = 2;
+    if (!state.companion.visitedMaps?.includes(safeId)) state.companion.visitedMaps = [...(state.companion.visitedMaps || []), safeId];
+  }
 
   if (adoptedCompanionWorld) {
     state.portals = adoptedCompanionWorld.portals;
@@ -2357,54 +2419,24 @@ function chooseCompanionNextMap(
   currentMapId: number,
   ally: HeroState
 ): number | null {
-  const companion = state.companion;
-  const hpPotions = countPotions(ally, db, 'HP');
-  // Need to resupply if out of potions and carrying gold
-  if (hpPotions <= 1 && ally.gold >= 70 && currentMapId !== 1) {
-    return 1;
+  // Party play: Тарен's destination is wherever Бурхан is.
+  const heroMap = state.currentMapId;
+  if (heroMap === currentMapId) return null;
+  const me = profileOf(ally, ALLY_ATTACK_INTERVAL);
+  const pots = countPotions(ally, db, 'HP');
+  const safeRoutes = routesFrom(maps, currentMapId, (id) => id === heroMap || assessMapThreat(db, id, me, null, pots).level !== 'DEADLY');
+  if (safeRoutes.has(heroMap)) return heroMap;
+  // No safe way through: get as close as possible via survivable maps.
+  let best: number | null = null;
+  let bestHops = Infinity;
+  for (const [id] of safeRoutes) {
+    const r = routesFrom(maps, id, () => true).get(heroMap);
+    if (r && r.hops < bestHops) {
+      bestHops = r.hops;
+      best = id;
+    }
   }
-
-  // Max safe map tier grows smoothly with Тарен's own level
-  const maxComfortMap = Math.min(45, Math.max(2, ally.level * 2 + 1));
-  const minComfortMap = Math.max(1, ally.level - 2);
-  const visited = new Set(companion.visitedMaps || [1]);
-  const hopsFromHere = computeMapHops(maps, currentMapId);
-
-  const playable = maps.filter(
-    (m) =>
-      m &&
-      m.id >= 1 &&
-      m.id <= maxComfortMap &&
-      m.walk?.some((row) => row.some((tile) => tile === 1)) &&
-      m.id !== currentMapId &&
-      hopsFromHere.has(m.id)
-  );
-
-  // Prefer closest-hop unvisited maps within level range first so companion enters adjacent new maps
-  const unvisitedTier = playable
-    .filter((m) => !visited.has(m.id) && m.id >= minComfortMap)
-    .sort((a, b) => {
-      const ha = hopsFromHere.get(a.id)?.hops ?? 999;
-      const hb = hopsFromHere.get(b.id)?.hops ?? 999;
-      return ha - hb || a.id - b.id;
-    });
-  if (unvisitedTier.length > 0) return unvisitedTier[0].id;
-
-  const anyUnvisited = playable
-    .filter((m) => !visited.has(m.id))
-    .sort((a, b) => {
-      const ha = hopsFromHere.get(a.id)?.hops ?? 999;
-      const hb = hopsFromHere.get(b.id)?.hops ?? 999;
-      return ha - hb || a.id - b.id;
-    });
-  if (anyUnvisited.length > 0) return anyUnvisited[0].id;
-
-  // Otherwise patrol level-matched hunting grounds different from current map
-  const huntingPool = playable.filter((m) => m.id >= minComfortMap && m.id !== 1);
-  if (huntingPool.length > 0) {
-    return huntingPool[Math.floor(Math.random() * huntingPool.length)].id;
-  }
-  return playable[0]?.id ?? null;
+  return best ?? heroMap;
 }
 
 export function updateCompanionAI(state: SimulationState, maps: MapData[], db: GameDatabase, dt: number): void {
@@ -2687,12 +2719,19 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
 
   // Build route targets
   const routeTargets = [
-    ...livingEnemies.map((e) => ({
+    ...livingEnemies
+      // On the hero's map, fight near the hero instead of wandering off alone.
+      .filter((e) => !sameMap || Math.hypot(e.x - state.hero.x, e.y - state.hero.y) <= 9 || Math.hypot(e.x - ally.x, e.y - ally.y) <= 2.5)
+      .map((e) => ({
       id: `e:${e.uid}`,
       kind: e.isBoss ? ('BOSS' as const) : ('ENEMY' as const),
       x: e.x,
       y: e.y,
-      urgency: (e.uid === companion.targetUid ? 14 : 0) + (e.aggro ? 8 : 0),
+      urgency:
+        (e.uid === companion.targetUid ? 14 : 0) +
+        (e.aggro ? 8 : 0) +
+        (sameMap && e.uid === state.botIntent.focusUid ? 18 : 0) +
+        (sameMap && e.aggro && Math.hypot(e.x - state.hero.x, e.y - state.hero.y) <= 1.9 ? 24 : 0),
     })),
     ...uncollectedResources.map((r) => ({
       id: `r:${r.uid}`,
@@ -2869,7 +2908,16 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
   let movePath: [number, number][] | null = null;
   let goalLabel = '';
 
-  const nonCombatRoute = allRoutes.find((r) => r.kind === 'QUEST_ITEM' || r.kind === 'RESOURCE' || r.kind === 'LOOT');
+  const heroHpPots = countPotions(state.hero, db, 'HP');
+  const nonCombatRoute = allRoutes.find((r) => {
+    if (r.kind !== 'QUEST_ITEM' && r.kind !== 'RESOURCE' && r.kind !== 'LOOT') return false;
+    if (!sameMap) return true;
+    if (Math.hypot(r.x - state.hero.x, r.y - state.hero.y) > 8) return false;
+    // Leave herbs to the hero when it is shorter on potions.
+    const res = r.kind === 'RESOURCE' ? activeResources.find((x) => `r:${x.uid}` === r.id) : null;
+    if (res?.kind === 'HERB' && heroHpPots < hpPots && heroHpPots < 4) return false;
+    return true;
+  });
   if (nonCombatRoute && (!targetEnemy || Math.hypot(targetEnemy.x - ally.x, targetEnemy.y - ally.y) > 4.5)) {
     const dObj = Math.hypot(nonCombatRoute.x - ally.x, nonCombatRoute.y - ally.y);
     if (dObj <= 1.55) {
@@ -2900,6 +2948,13 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
     movePath = merchRoute.path;
     goalLabel = 'Иду к торговцу';
   }
+  if (!movePath && sameMap && state.hero.hp > 0 && Math.hypot(state.hero.x - ally.x, state.hero.y - ally.y) > 3.5) {
+    const toHero = findPathAStar(map, Math.round(ally.x), Math.round(ally.y), Math.round(state.hero.x), Math.round(state.hero.y));
+    if (toHero && toHero.length > 0) {
+      movePath = toHero;
+      goalLabel = 'Держусь рядом с Бурханом';
+    }
+  }
 
   // 7. Independent World Travel via Portals when map is cleared (or out of potions!)
   const mapClearSec = sameMap ? state.mapClearTimeSec : companion.remoteWorld?.mapClearTimeSec || 0;
@@ -2908,6 +2963,7 @@ export function updateCompanionAI(state: SimulationState, maps: MapData[], db: G
     (companion.portalLockTimer || 0) <= 0 &&
     activePortals.length > 0 &&
     (shouldLeaveForSupplies ||
+      (!sameMap && nearbyEnemies.length === 0) ||
       (reachableEnemies.length === 0 && !nonCombatRoute && mapClearSec > 3.5 && (companion.travelCooldown || 0) <= 0));
 
   if (!movePath && readyToTravel) {
